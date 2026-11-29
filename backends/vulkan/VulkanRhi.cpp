@@ -797,7 +797,7 @@ public:
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivci.format = ici.format;
         ivci.subresourceRange = {
-            (desc.format == TextureFormat::Depth32F) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+            static_cast<VkImageAspectFlags>((desc.format == TextureFormat::Depth32F) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
             0, 1, 0, 1
         };
         VkImageView view = VK_NULL_HANDLE;
