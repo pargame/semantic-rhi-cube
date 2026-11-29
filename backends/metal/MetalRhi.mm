@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <stdexcept>
@@ -307,8 +308,7 @@ public:
 
     ~MetalDevice() override {
         waitIdle();
-        // Drain main-queue completion blocks queued by ImGui_ImplMetal_RenderDrawData before shutdown
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+        drainImGuiMetalCompletions();
         ImGui_ImplMetal_Shutdown();
         ImGui_ImplSDL3_Shutdown();
         if (_metalView) {
@@ -421,6 +421,25 @@ public:
     }
 
     int maxInFlight() const noexcept override { return _maxInFlight; }
+
+    // ImGui_ImplMetal_RenderDrawData's completion handler dispatch_async()s a block onto the main
+    // queue that dereferences its backend data; running it after ImGui_ImplMetal_Shutdown() is a
+    // use-after-free. A sentinel command buffer completes after every earlier one on this queue, and
+    // the main queue is FIFO, so once the sentinel's block has run all ImGui blocks have run too.
+    void drainImGuiMetalCompletions() {
+        if (!_queue) return;
+        auto drained = std::make_shared<std::atomic<bool>>(false);
+        id<MTLCommandBuffer> sentinel = [_queue commandBuffer];
+        [sentinel addCompletedHandler:^(id<MTLCommandBuffer>) {
+            dispatch_async(dispatch_get_main_queue(), ^{ drained->store(true); });
+        }];
+        [sentinel commit];
+        [sentinel waitUntilCompleted];
+        const double deadline = SDL_GetTicks() + 2000.0;
+        while (!drained->load() && SDL_GetTicks() < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+        }
+    }
 
     void waitIdle() override {
         for (int i = 0; i < _maxInFlight; ++i) {
