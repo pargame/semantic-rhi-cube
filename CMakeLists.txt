@@ -179,3 +179,10 @@ if(ENABLE_DX12 AND WIN32)
         d3dcompiler
     )
 endif()
+
+if(WIN32)
+    add_custom_command(TARGET semantic_rhi_cube POST_BUILD
+        COMMAND "$<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:semantic_rhi_cube>>,${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:semantic_rhi_cube>;$<TARGET_FILE_DIR:semantic_rhi_cube>,${CMAKE_COMMAND};-E;true>"
+        COMMAND_EXPAND_LISTS
+    )
+endif()

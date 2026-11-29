@@ -26,6 +26,7 @@ jobs:
         run: |
           cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=OFF
           cmake --build build --config Release
+          if (!(Test-Path build\Release\SDL3.dll)) { exit 1 }
 
   windows-vulkan:
     runs-on: windows-latest
@@ -44,6 +45,7 @@ jobs:
         run: |
           cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=ON
           cmake --build build --config Release
+          if (!(Test-Path build\Release\SDL3.dll)) { exit 1 }
 
   linux-vulkan:
     runs-on: ubuntu-latest
