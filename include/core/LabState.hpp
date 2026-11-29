@@ -35,6 +35,8 @@ struct alignas(16) PostUniforms {
 
 static_assert(sizeof(PostUniforms) == 32);
 
+struct LabPreset;
+
 struct LabSettings {
     // Stage 2: Time
     bool  paused = false;
@@ -52,8 +54,8 @@ struct LabSettings {
     bool wireframe = false;
 
     // Stage 5: Discretization & MSAA
-    int sampleCount = 4; // 1 or 4
-    int pixelScale = 1;  // 1, 4, 8
+    int sampleCount = 4; // one of kMsaaOptions
+    int pixelScale = 1;  // 1..8: Scene Pass renders at 1/N resolution, upscaled with nearest sampling
 
     // Stage 6: Occlusion & Transparency
     bool depthTest = true;
@@ -73,51 +75,88 @@ struct LabSettings {
     float exposure = 1.0f;
     ToneMapMode toneMap = ToneMapMode::ACES;
     bool srgbEncode = true;
-    int  quantizeBits = 8; // 8, 4, 2
+    int  quantizeBits = 8; // one of kQuantizeOptions
 
     // Stage 9: Temporal Isolation & VSync
     int  maxInFlight = 3; // 1..3
     bool vsync = true;
 
-    void applyPreset(const char* name) {
-        *this = LabSettings{};
-        std::string n(name);
-        if (n == "culling-off") {
-            cullMode = 0;
-            wireframe = true;
-        } else if (n == "aliasing") {
-            sampleCount = 1;
-            pixelScale = 6;
-        } else if (n == "ztest-off") {
-            depthTest = false;
-        } else if (n == "glass-unsorted") {
-            showGlass = true;
-            sortGlass = false;
-            cameraYaw = 0.45f;
-            cameraPitch = 0.15f;
-        } else if (n == "gamma-blend") {
-            showGlass = true;
-            sortGlass = true;
-            gammaSpaceBlend = true;
-            cameraYaw = 0.35f;
-        } else if (n == "pbr-metal") {
-            shading = ShadingMode::PBR;
-            roughness = 0.15f;
-            metallic = 0.92f;
-            lightIntensity = 2.8f;
-        } else if (n == "hdr-clamp") {
-            shading = ShadingMode::PBR;
-            roughness = 0.2f;
-            metallic = 0.4f;
-            lightIntensity = 6.5f;
-            toneMap = ToneMapMode::Clamp;
-        } else if (n == "gamma-off") {
-            srgbEncode = false;
-        } else if (n == "quantize-2bit") {
-            quantizeBits = 2;
-        }
-    }
+    void applyPreset(const LabPreset& preset);
 };
+
+// Allowed values for discrete settings; UI combos are generated from these tables.
+struct IntOption {
+    int         value;
+    const char* label;
+};
+
+inline constexpr std::array<IntOption, 2> kMsaaOptions = {{
+    {1, "1x (Off)"},
+    {4, "4x MSAA"},
+}};
+
+inline constexpr std::array<IntOption, 3> kQuantizeOptions = {{
+    {8, "8-bit (256)"},
+    {4, "4-bit (16)"},
+    {2, "2-bit (4)"},
+}};
+
+struct LabPreset {
+    const char* label;
+    void (*apply)(LabSettings&);
+};
+
+// Applied on top of LabSettings{} defaults. The two glass presets also set a camera angle because
+// the sorting/blending artifact they demonstrate is only visible from that view.
+inline constexpr std::array<LabPreset, 10> kLabPresets = {{
+    {"Default",            [](LabSettings&) {}},
+    {"4. Culling Off",     [](LabSettings& s) { s.cullMode = 0; s.wireframe = true; }},
+    {"5. Aliasing",        [](LabSettings& s) { s.sampleCount = 1; s.pixelScale = 6; }},
+    {"6. Z-Test Broken",   [](LabSettings& s) { s.depthTest = false; }},
+    {"6. Glass Unsorted",  [](LabSettings& s) {
+        s.showGlass = true;
+        s.sortGlass = false;
+        s.cameraYaw = 0.45f;
+        s.cameraPitch = 0.15f;
+    }},
+    {"6. Gamma Blend",     [](LabSettings& s) {
+        s.showGlass = true;
+        s.sortGlass = true;
+        s.gammaSpaceBlend = true;
+        s.cameraYaw = 0.35f;
+    }},
+    {"7. PBR Metal",       [](LabSettings& s) {
+        s.shading = ShadingMode::PBR;
+        s.roughness = 0.15f;
+        s.metallic = 0.92f;
+        s.lightIntensity = 2.8f;
+    }},
+    {"8. HDR Clamp",       [](LabSettings& s) {
+        s.shading = ShadingMode::PBR;
+        s.roughness = 0.2f;
+        s.metallic = 0.4f;
+        s.lightIntensity = 6.5f;
+        s.toneMap = ToneMapMode::Clamp;
+    }},
+    {"8. Gamma Off",       [](LabSettings& s) { s.srgbEncode = false; }},
+    {"8. 2-Bit",           [](LabSettings& s) { s.quantizeBits = 2; }},
+}};
+
+// Resets visual/render settings only; time, observer and frame pacing (Stages 2, 3, 9) carry over
+// unless the preset itself overrides them.
+inline void LabSettings::applyPreset(const LabPreset& preset) {
+    LabSettings next{};
+    next.paused = paused;
+    next.rotationSpeed = rotationSpeed;
+    next.cameraYaw = cameraYaw;
+    next.cameraPitch = cameraPitch;
+    next.cameraDistance = cameraDistance;
+    next.fovDeg = fovDeg;
+    next.maxInFlight = maxInFlight;
+    next.vsync = vsync;
+    preset.apply(next);
+    *this = next;
+}
 
 struct TelemetryState {
     uint64_t psoHits = 0;

@@ -29,7 +29,7 @@ public:
         _quadVB = _device->createBuffer(rhi::BufferUsage::Vertex, kQuadVertices.data(), sizeof(kQuadVertices));
         _quadIB = _device->createBuffer(rhi::BufferUsage::Index, kQuadIndices.data(), sizeof(kQuadIndices));
 
-        recreateSceneTargets(true);
+        recreateSceneTargets(desiredTargetConfig());
     }
 
     ~LabApp() {
@@ -43,10 +43,9 @@ public:
             uint32_t w = static_cast<uint32_t>(ev.window.data1);
             uint32_t h = static_cast<uint32_t>(ev.window.data2);
             if (w > 0 && h > 0) {
+                // Scene targets follow in tickAndRender(), which also catches backend-internal resizes.
                 _device->waitIdle();
                 _device->swapchain()->resize(w, h);
-                ++_telemetry.renegotiationCount;
-                recreateSceneTargets(false);
             }
         }
         ImGuiIO& io = ImGui::GetIO();
@@ -66,6 +65,35 @@ public:
     }
 
     void tickAndRender() {
+        _device->runFrame([this] { renderFrame(); });
+    }
+
+private:
+    // Everything that determines the Scene Pass render targets; any change forces re-allocation.
+    struct SceneTargetConfig {
+        int               sampleCount = 0;
+        int               pixelScale = 0;
+        rhi::TextureFormat format = rhi::TextureFormat::RGBA16F;
+        uint32_t          swapW = 0;
+        uint32_t          swapH = 0;
+
+        bool operator==(const SceneTargetConfig&) const = default;
+    };
+
+    SceneTargetConfig desiredTargetConfig() const {
+        // Gamma-space blending is a glass-only experiment; while the glass is hidden its (hidden) toggle
+        // must not change the scene format.
+        const bool gammaSpace = _settings.showGlass && _settings.gammaSpaceBlend;
+        return {
+            _settings.sampleCount,
+            _settings.pixelScale,
+            gammaSpace ? rhi::TextureFormat::RGBA8_UNORM : rhi::TextureFormat::RGBA16F,
+            _device->swapchain()->width(),
+            _device->swapchain()->height(),
+        };
+    }
+
+    void renderFrame() {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - _lastFrameTime).count();
         _lastFrameTime = now;
@@ -74,7 +102,8 @@ public:
             _telemetry.fps = _telemetry.fps * 0.9 + (1.0 / dt) * 0.1;
         }
         if (!_settings.paused) {
-            _angle += 0.85 * static_cast<double>(_settings.rotationSpeed) * dt;
+            // Clamp so a long stall (e.g. resuming from minimize) does not jump the rotation.
+            _angle += 0.85 * static_cast<double>(_settings.rotationSpeed) * std::min(dt, 0.1);
         }
 
         // Sync Stage 9 runtime settings
@@ -86,16 +115,54 @@ public:
             _device->swapchain()->setVSync(_settings.vsync);
         }
 
-        // Check if Scene Pass targets need recreation (MSAA, pixelScale, linear/gamma format)
-        rhi::TextureFormat desiredSceneFmt = _settings.gammaSpaceBlend
-            ? rhi::TextureFormat::RGBA8_UNORM
-            : rhi::TextureFormat::RGBA16F;
-        if (_sceneSampleCount != _settings.sampleCount ||
-            _scenePixelScale != _settings.pixelScale ||
-            _sceneFormat != desiredSceneFmt) {
+        // Re-sync Scene Pass targets (MSAA, pixelScale, linear/gamma format, swapchain size)
+        const SceneTargetConfig desired = desiredTargetConfig();
+        if (desired != _target) {
+            if (desired.swapW != _target.swapW || desired.swapH != _target.swapH) {
+                ++_telemetry.renegotiationCount;
+            }
             _device->waitIdle();
-            recreateSceneTargets(false);
+            recreateSceneTargets(desired);
         }
+
+        // Resolve every PSO before beginFrame(): a compile failure then throws while no frame slot is held.
+        const bool useMsaa = (_target.sampleCount > 1);
+        const bool useGammaSpace = (_target.format == rhi::TextureFormat::RGBA8_UNORM);
+        const bool drawGlass = _settings.showGlass;
+
+        rhi::PipelineDesc cubePsoDesc{};
+        cubePsoDesc.passKind = rhi::ShaderPassKind::Scene;
+        cubePsoDesc.colorFormat = _target.format;
+        cubePsoDesc.depthFormat = rhi::TextureFormat::Depth32F;
+        cubePsoDesc.hasDepth = true;
+        cubePsoDesc.sampleCount = static_cast<uint32_t>(_target.sampleCount);
+        cubePsoDesc.cullMode = static_cast<rhi::CullMode>(_settings.cullMode);
+        cubePsoDesc.fillMode = (_settings.wireframe && _adapterInfo.supportsWireframe)
+            ? rhi::FillMode::Wireframe : rhi::FillMode::Solid;
+        cubePsoDesc.depthTest = _settings.depthTest;
+        cubePsoDesc.depthWrite = _settings.depthTest;
+        cubePsoDesc.blendEnable = false;
+        auto* cubePso = getPipeline(cubePsoDesc);
+
+        rhi::IPipelineState* glassPso = nullptr;
+        if (drawGlass) {
+            rhi::PipelineDesc glassPsoDesc = cubePsoDesc;
+            glassPsoDesc.cullMode = rhi::CullMode::None;
+            glassPsoDesc.depthWrite = false;
+            glassPsoDesc.blendEnable = true;
+            glassPso = getPipeline(glassPsoDesc);
+        }
+
+        rhi::PipelineDesc postPsoDesc{};
+        postPsoDesc.passKind = rhi::ShaderPassKind::PostProcess;
+        postPsoDesc.colorFormat = _device->swapchain()->format();
+        postPsoDesc.hasDepth = false;
+        postPsoDesc.sampleCount = 1;
+        postPsoDesc.cullMode = rhi::CullMode::None;
+        postPsoDesc.depthTest = false;
+        postPsoDesc.depthWrite = false;
+        postPsoDesc.blendEnable = false;
+        auto* postPso = getPipeline(postPsoDesc);
 
         auto* cmd = _device->beginFrame();
         if (!cmd) return;
@@ -131,8 +198,6 @@ public:
         cmd->begin();
 
         // ================= PASS 1: Scene Pass =================
-        const bool useMsaa = (_sceneSampleCount > 1);
-        const bool useGammaSpace = (_sceneFormat == rhi::TextureFormat::RGBA8_UNORM);
         rhi::ITexture* colorAttachment = useMsaa ? _sceneMsaaTex.get() : _sceneResolveTex.get();
         rhi::ITexture* resolveAttachment = useMsaa ? _sceneResolveTex.get() : nullptr;
 
@@ -156,20 +221,6 @@ public:
         cmd->setScissor(0, 0, rw, rh);
 
         // 1A. Opaque Rotating Cube
-        rhi::PipelineDesc cubePsoDesc{};
-        cubePsoDesc.passKind = rhi::ShaderPassKind::Scene;
-        cubePsoDesc.colorFormat = _sceneFormat;
-        cubePsoDesc.depthFormat = rhi::TextureFormat::Depth32F;
-        cubePsoDesc.hasDepth = true;
-        cubePsoDesc.sampleCount = static_cast<uint32_t>(_sceneSampleCount);
-        cubePsoDesc.cullMode = static_cast<rhi::CullMode>(_settings.cullMode);
-        cubePsoDesc.fillMode = _settings.wireframe ? rhi::FillMode::Wireframe : rhi::FillMode::Solid;
-        cubePsoDesc.depthTest = _settings.depthTest;
-        cubePsoDesc.depthWrite = _settings.depthTest;
-        cubePsoDesc.blendEnable = false;
-
-        auto* cubePso = _psoCache.getOrCreate(
-            cubePsoDesc, _telemetry.psoHits, _telemetry.psoMisses, _telemetry.lastPsoCompileMs);
         cmd->setPipeline(cubePso);
 
         SceneUniforms cubeU{};
@@ -189,14 +240,7 @@ public:
         cmd->drawIndexed(static_cast<uint32_t>(kCubeIndices.size()));
 
         // 1B. Translucent Glass Panes (Stage 6 Transparency & Blending)
-        if (_settings.showGlass) {
-            rhi::PipelineDesc glassPsoDesc = cubePsoDesc;
-            glassPsoDesc.cullMode = rhi::CullMode::None;
-            glassPsoDesc.depthWrite = false;
-            glassPsoDesc.blendEnable = true;
-
-            auto* glassPso = _psoCache.getOrCreate(
-                glassPsoDesc, _telemetry.psoHits, _telemetry.psoMisses, _telemetry.lastPsoCompileMs);
+        if (drawGlass) {
             cmd->setPipeline(glassPso);
             cmd->setVertexBuffer(_quadVB.get());
             cmd->setIndexBuffer(_quadIB.get());
@@ -248,18 +292,6 @@ public:
         cmd->setViewport(0, 0, static_cast<float>(sw), static_cast<float>(sh));
         cmd->setScissor(0, 0, sw, sh);
 
-        rhi::PipelineDesc postPsoDesc{};
-        postPsoDesc.passKind = rhi::ShaderPassKind::PostProcess;
-        postPsoDesc.colorFormat = _device->swapchain()->format();
-        postPsoDesc.hasDepth = false;
-        postPsoDesc.sampleCount = 1;
-        postPsoDesc.cullMode = rhi::CullMode::None;
-        postPsoDesc.depthTest = false;
-        postPsoDesc.depthWrite = false;
-        postPsoDesc.blendEnable = false;
-
-        auto* postPso = _psoCache.getOrCreate(
-            postPsoDesc, _telemetry.psoHits, _telemetry.psoMisses, _telemetry.lastPsoCompileMs);
         cmd->setPipeline(postPso);
 
         PostUniforms postU{};
@@ -270,7 +302,7 @@ public:
         postU.decodeGammaInput = useGammaSpace ? 1 : 0;
 
         cmd->setTexture(_sceneResolveTex.get(),
-                        (_scenePixelScale > 1) ? rhi::SamplerKind::NearestClamp : rhi::SamplerKind::LinearClamp);
+                        (_target.pixelScale > 1) ? rhi::SamplerKind::NearestClamp : rhi::SamplerKind::LinearClamp);
         cmd->setUniform(&postU, sizeof(postU));
         cmd->drawFullscreenTriangle();
 
@@ -291,32 +323,34 @@ public:
         }
     }
 
-private:
-    void recreateSceneTargets(bool initial) {
-        const uint32_t sw = std::max(1u, _device->swapchain()->width());
-        const uint32_t sh = std::max(1u, _device->swapchain()->height());
-        const uint32_t rw = std::max(1u, sw / static_cast<uint32_t>(_settings.pixelScale));
-        const uint32_t rh = std::max(1u, sh / static_cast<uint32_t>(_settings.pixelScale));
+    rhi::IPipelineState* getPipeline(const rhi::PipelineDesc& desc) {
+        return _psoCache.getOrCreate(desc, _telemetry.psoHits, _telemetry.psoMisses, _telemetry.lastPsoCompileMs);
+    }
 
-        _sceneSampleCount = _settings.sampleCount;
-        _scenePixelScale = _settings.pixelScale;
-        _sceneFormat = _settings.gammaSpaceBlend ? rhi::TextureFormat::RGBA8_UNORM : rhi::TextureFormat::RGBA16F;
+    void recreateSceneTargets(const SceneTargetConfig& cfg) {
+        const uint32_t sw = std::max(1u, cfg.swapW);
+        const uint32_t sh = std::max(1u, cfg.swapH);
+        const uint32_t scale = static_cast<uint32_t>(std::max(1, cfg.pixelScale));
+        const uint32_t rw = std::max(1u, sw / scale);
+        const uint32_t rh = std::max(1u, sh / scale);
+
+        _target = cfg;
         _telemetry.currentWidth = sw;
         _telemetry.currentHeight = sh;
 
         rhi::TextureDesc resolveDesc{};
         resolveDesc.width = rw;
         resolveDesc.height = rh;
-        resolveDesc.format = _sceneFormat;
+        resolveDesc.format = cfg.format;
         resolveDesc.sampleCount = 1;
         resolveDesc.renderTarget = true;
         resolveDesc.shaderRead = true;
         resolveDesc.debugName = "SceneResolve";
         _sceneResolveTex = _device->createTexture(resolveDesc);
 
-        if (_sceneSampleCount > 1) {
+        if (cfg.sampleCount > 1) {
             rhi::TextureDesc msaaDesc = resolveDesc;
-            msaaDesc.sampleCount = static_cast<uint32_t>(_sceneSampleCount);
+            msaaDesc.sampleCount = static_cast<uint32_t>(cfg.sampleCount);
             msaaDesc.shaderRead = false;
             msaaDesc.memoryless = true;
             msaaDesc.debugName = "SceneMSAA";
@@ -329,16 +363,33 @@ private:
         depthDesc.width = rw;
         depthDesc.height = rh;
         depthDesc.format = rhi::TextureFormat::Depth32F;
-        depthDesc.sampleCount = static_cast<uint32_t>(_sceneSampleCount);
+        depthDesc.sampleCount = static_cast<uint32_t>(cfg.sampleCount);
         depthDesc.renderTarget = true;
         depthDesc.shaderRead = false;
         depthDesc.memoryless = true;
         depthDesc.debugName = "SceneDepth";
         _sceneDepthTex = _device->createTexture(depthDesc);
+    }
 
-        if (!initial) {
-            // Track target re-allocation
+    template <size_t N>
+    static bool optionCombo(const char* label, int& value, const std::array<IntOption, N>& options) {
+        const IntOption* current = &options[0];
+        for (const auto& o : options) {
+            if (o.value == value) current = &o;
         }
+        bool changed = false;
+        if (ImGui::BeginCombo(label, current->label)) {
+            for (const auto& o : options) {
+                const bool selected = (&o == current);
+                if (ImGui::Selectable(o.label, selected)) {
+                    value = o.value;
+                    changed = true;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        return changed;
     }
 
     void buildImGuiPanel() {
@@ -348,25 +399,18 @@ private:
 
         // Quick Presets
         if (ImGui::CollapsingHeader("Quick Presets", ImGuiTreeNodeFlags_DefaultOpen)) {
-            if (ImGui::Button("Default")) _settings.applyPreset("default");
-            ImGui::SameLine();
-            if (ImGui::Button("4. Culling Off")) _settings.applyPreset("culling-off");
-            ImGui::SameLine();
-            if (ImGui::Button("5. Aliasing")) _settings.applyPreset("aliasing");
-
-            if (ImGui::Button("6. Z-Test Broken")) _settings.applyPreset("ztest-off");
-            ImGui::SameLine();
-            if (ImGui::Button("6. Glass Unsorted")) _settings.applyPreset("glass-unsorted");
-
-            if (ImGui::Button("6. Gamma Blend")) _settings.applyPreset("gamma-blend");
-            ImGui::SameLine();
-            if (ImGui::Button("7. PBR Metal")) _settings.applyPreset("pbr-metal");
-
-            if (ImGui::Button("8. HDR Clamp")) _settings.applyPreset("hdr-clamp");
-            ImGui::SameLine();
-            if (ImGui::Button("8. Gamma Off")) _settings.applyPreset("gamma-off");
-            ImGui::SameLine();
-            if (ImGui::Button("8. 2-Bit")) _settings.applyPreset("quantize-2bit");
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float rightEdge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            for (size_t i = 0; i < kLabPresets.size(); ++i) {
+                const LabPreset& preset = kLabPresets[i];
+                if (i > 0) {
+                    // Flow layout: stay on the current row while the next button still fits.
+                    const float buttonW = ImGui::CalcTextSize(preset.label).x + style.FramePadding.x * 2.0f;
+                    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + buttonW <= rightEdge) ImGui::SameLine();
+                }
+                if (ImGui::Button(preset.label)) _settings.applyPreset(preset);
+            }
+            ImGui::TextDisabled("Presets keep rotation, camera and frame pacing.");
         }
 
         // Stage 0 Live Monitor
@@ -412,15 +456,21 @@ private:
                 _settings.projection = static_cast<ProjectionMode>(proj);
             }
             ImGui::Combo("Cull Mode (PSO)", &_settings.cullMode, "None\0Back\0Front\0");
-            ImGui::Checkbox("Wireframe (PSO)", &_settings.wireframe);
+            if (_adapterInfo.supportsWireframe) {
+                ImGui::Checkbox("Wireframe (PSO)", &_settings.wireframe);
+            } else {
+                ImGui::BeginDisabled();
+                bool off = false;
+                ImGui::Checkbox("Wireframe (PSO)", &off);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::TextDisabled("(fillModeNonSolid unsupported)");
+            }
         }
 
         // Stage 5
         if (ImGui::CollapsingHeader("Stage 5: Discretization & MSAA", ImGuiTreeNodeFlags_DefaultOpen)) {
-            int msaaIdx = (_settings.sampleCount == 4) ? 1 : 0;
-            if (ImGui::Combo("MSAA (PSO)", &msaaIdx, "1x (Off)\0 4x MSAA\0")) {
-                _settings.sampleCount = (msaaIdx == 1) ? 4 : 1;
-            }
+            optionCombo("MSAA (PSO)", _settings.sampleCount, kMsaaOptions);
             ImGui::SliderInt("Pixel Zoom (1-8x)", &_settings.pixelScale, 1, 8);
         }
 
@@ -460,10 +510,7 @@ private:
                 _settings.toneMap = static_cast<ToneMapMode>(tm);
             }
             ImGui::Checkbox("sRGB Gamma Encoding", &_settings.srgbEncode);
-            int qIdx = (_settings.quantizeBits == 8) ? 0 : ((_settings.quantizeBits == 4) ? 1 : 2);
-            if (ImGui::Combo("Bit Quantization", &qIdx, "8-bit (256)\0 4-bit (16)\0 2-bit (4)\0")) {
-                _settings.quantizeBits = (qIdx == 0) ? 8 : ((qIdx == 1) ? 4 : 2);
-            }
+            optionCombo("Bit Quantization", _settings.quantizeBits, kQuantizeOptions);
         }
 
         // Stage 9
@@ -491,9 +538,7 @@ private:
     std::unique_ptr<rhi::ITexture> _sceneResolveTex;
     std::unique_ptr<rhi::ITexture> _sceneDepthTex;
 
-    int _sceneSampleCount = 0;
-    int _scenePixelScale = 0;
-    rhi::TextureFormat _sceneFormat = rhi::TextureFormat::RGBA16F;
+    SceneTargetConfig _target{}; // configuration the live scene targets were created with
 
     LabSettings _settings{};
     TelemetryState _telemetry{};
