@@ -1,0 +1,46 @@
+name: Multi-OS Build CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos-metal:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDL3 & Ninja
+        run: brew install sdl3 ninja
+      - name: Configure & Build (Metal RHI)
+        run: |
+          cmake -S . -B build -G Ninja -DENABLE_METAL=ON -DENABLE_VULKAN=OFF
+          cmake --build build
+
+  windows-dx12-vulkan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.2.0
+        with:
+          vulkan-query-version: latest
+          vulkan-components: Vulkan-Headers,Vulkan-Loader,glslang
+      - name: Configure & Build (DX12 + Vulkan RHI)
+        run: |
+          cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=ON
+          cmake --build build --config Release
+
+  linux-vulkan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan & SDL3 deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libvulkan-dev glslang-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libdbus-1-dev
+      - name: Configure & Build (Vulkan RHI)
+        run: |
+          cmake -S . -B build -G Ninja -DENABLE_VULKAN=ON
+          cmake --build build

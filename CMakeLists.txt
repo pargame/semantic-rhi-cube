@@ -103,6 +103,7 @@ target_include_directories(semantic_rhi_cube PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx12
 )
 
 target_link_libraries(semantic_rhi_cube PRIVATE
