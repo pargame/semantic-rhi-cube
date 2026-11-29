@@ -131,11 +131,13 @@ public:
         cmd->begin();
 
         // ================= PASS 1: Scene Pass =================
-        rhi::ITexture* colorAttachment = (_settings.sampleCount > 1) ? _sceneMsaaTex.get() : _sceneResolveTex.get();
-        rhi::ITexture* resolveAttachment = (_settings.sampleCount > 1) ? _sceneResolveTex.get() : nullptr;
+        const bool useMsaa = (_sceneSampleCount > 1);
+        const bool useGammaSpace = (_sceneFormat == rhi::TextureFormat::RGBA8_UNORM);
+        rhi::ITexture* colorAttachment = useMsaa ? _sceneMsaaTex.get() : _sceneResolveTex.get();
+        rhi::ITexture* resolveAttachment = useMsaa ? _sceneResolveTex.get() : nullptr;
 
         cmd->barrier(colorAttachment,
-                     (_settings.sampleCount > 1) ? rhi::ResourceState::RenderTarget : rhi::ResourceState::ShaderRead,
+                     useMsaa ? rhi::ResourceState::RenderTarget : rhi::ResourceState::ShaderRead,
                      rhi::ResourceState::RenderTarget, "SceneColor");
         cmd->barrier(_sceneDepthTex.get(), rhi::ResourceState::DepthWrite, rhi::ResourceState::DepthWrite, "SceneDepth");
 
@@ -159,7 +161,7 @@ public:
         cubePsoDesc.colorFormat = _sceneFormat;
         cubePsoDesc.depthFormat = rhi::TextureFormat::Depth32F;
         cubePsoDesc.hasDepth = true;
-        cubePsoDesc.sampleCount = static_cast<uint32_t>(_settings.sampleCount);
+        cubePsoDesc.sampleCount = static_cast<uint32_t>(_sceneSampleCount);
         cubePsoDesc.cullMode = static_cast<rhi::CullMode>(_settings.cullMode);
         cubePsoDesc.fillMode = _settings.wireframe ? rhi::FillMode::Wireframe : rhi::FillMode::Solid;
         cubePsoDesc.depthTest = _settings.depthTest;
@@ -178,7 +180,7 @@ public:
         cubeU.projectionMatrix = proj;
         cubeU.lightDirIntensity = {lightDir.x, lightDir.y, lightDir.z, _settings.lightIntensity};
         cubeU.cameraPosMode = {camPos.x, camPos.y, camPos.z, static_cast<float>(_settings.shading)};
-        cubeU.materialParams = {_settings.roughness, _settings.metallic, 1.0f, _settings.gammaSpaceBlend ? 1.0f : 0.0f};
+        cubeU.materialParams = {_settings.roughness, _settings.metallic, 1.0f, useGammaSpace ? 1.0f : 0.0f};
         cubeU.colorOverride = {0, 0, 0, 0};
 
         cmd->setVertexBuffer(_cubeVB.get());
@@ -265,10 +267,10 @@ public:
         postU.toneMapMode = static_cast<int>(_settings.toneMap);
         postU.srgbEncode = _settings.srgbEncode ? 1 : 0;
         postU.quantizeBits = _settings.quantizeBits;
-        postU.decodeGammaInput = _settings.gammaSpaceBlend ? 1 : 0;
+        postU.decodeGammaInput = useGammaSpace ? 1 : 0;
 
         cmd->setTexture(_sceneResolveTex.get(),
-                        (_settings.pixelScale > 1) ? rhi::SamplerKind::NearestClamp : rhi::SamplerKind::LinearClamp);
+                        (_scenePixelScale > 1) ? rhi::SamplerKind::NearestClamp : rhi::SamplerKind::LinearClamp);
         cmd->setUniform(&postU, sizeof(postU));
         cmd->drawFullscreenTriangle();
 
