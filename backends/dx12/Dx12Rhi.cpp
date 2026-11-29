@@ -196,10 +196,12 @@ class Dx12CommandList final : public ICommandList {
 public:
     Dx12CommandList(ID3D12GraphicsCommandList* cmd, Dx12Swapchain* sc, ID3D12RootSignature* rootSig,
                     ID3D12DescriptorHeap* srvHeap, ID3D12DescriptorHeap* samplerHeap, uint32_t samplerStep,
-                    Dx12Buffer** uniformRings, std::vector<std::string>& barrierLog, std::vector<std::string>& validationLog)
+                    Dx12Buffer** uniformRings, ID3D12QueryHeap* timestampHeap, ID3D12Resource* timestampReadback,
+                    std::vector<std::string>& barrierLog, std::vector<std::string>& validationLog)
         : _cmd(cmd), _swapchain(sc), _rootSig(rootSig), _srvHeap(srvHeap),
           _samplerHeap(samplerHeap), _samplerStep(samplerStep),
-          _uniformRings(uniformRings), _barrierLog(barrierLog), _validationLog(validationLog) {}
+          _uniformRings(uniformRings), _timestampHeap(timestampHeap), _timestampReadback(timestampReadback),
+          _barrierLog(barrierLog), _validationLog(validationLog) {}
 
     void resetSlot(uint32_t slot) {
         _frameSlot = slot;
@@ -209,6 +211,9 @@ public:
     }
 
     void begin() override {
+        if (_timestampHeap) {
+            _cmd->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, _frameSlot * 2);
+        }
         _cmd->SetGraphicsRootSignature(_rootSig);
         ID3D12DescriptorHeap* heaps[] = {_srvHeap, _samplerHeap};
         _cmd->SetDescriptorHeaps(2, heaps);
@@ -216,6 +221,11 @@ public:
     }
 
     void end() override {
+        if (_timestampHeap && _timestampReadback) {
+            _cmd->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, _frameSlot * 2 + 1);
+            _cmd->ResolveQueryData(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, _frameSlot * 2, 2,
+                                   _timestampReadback, static_cast<UINT64>(_frameSlot) * 2 * sizeof(uint64_t));
+        }
         dxCheck(_cmd->Close(), "ID3D12GraphicsCommandList::Close");
     }
 
@@ -375,6 +385,8 @@ private:
     ID3D12DescriptorHeap* _samplerHeap;
     uint32_t _samplerStep;
     Dx12Buffer** _uniformRings;
+    ID3D12QueryHeap* _timestampHeap = nullptr;
+    ID3D12Resource* _timestampReadback = nullptr;
     std::vector<std::string>& _barrierLog;
     std::vector<std::string>& _validationLog;
     uint32_t _frameSlot = 0;
@@ -497,9 +509,40 @@ public:
         dxCheck(_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _allocs[0].Get(), nullptr, IID_PPV_ARGS(&_cmdListRaw)), "CreateCommandList");
         _cmdListRaw->Close();
 
+        if (SUCCEEDED(_queue->GetTimestampFrequency(&_timestampFreq)) && _timestampFreq > 0) {
+            D3D12_QUERY_HEAP_DESC qhd{};
+            qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qhd.Count = kMaxFramesInFlight * 2;
+            if (SUCCEEDED(_device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&_timestampHeap)))) {
+                D3D12_HEAP_PROPERTIES rhp{D3D12_HEAP_TYPE_READBACK};
+                D3D12_RESOURCE_DESC rrd{};
+                rrd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rrd.Width = kMaxFramesInFlight * 2 * sizeof(uint64_t);
+                rrd.Height = 1;
+                rrd.DepthOrArraySize = 1;
+                rrd.MipLevels = 1;
+                rrd.SampleDesc.Count = 1;
+                rrd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(_device->CreateCommittedResource(
+                        &rhp, D3D12_HEAP_FLAG_NONE, &rrd, D3D12_RESOURCE_STATE_COPY_DEST,
+                        nullptr, IID_PPV_ARGS(&_timestampReadback)))) {
+                    void* mapped = nullptr;
+                    if (SUCCEEDED(_timestampReadback->Map(0, nullptr, &mapped))) {
+                        _timestampMapped = static_cast<const uint64_t*>(mapped);
+                    } else {
+                        _timestampReadback.Reset();
+                        _timestampHeap.Reset();
+                    }
+                } else {
+                    _timestampHeap.Reset();
+                }
+            }
+        }
+
         _cmdList = std::make_unique<Dx12CommandList>(_cmdListRaw.Get(), _swapchain.get(), _rootSig.Get(),
                                                      _srvHeap.Get(), _samplerHeap.Get(), _samplerStep,
-                                                     _uniformRingPtrs.data(), _barrierLog, _validationLog);
+                                                     _uniformRingPtrs.data(), _timestampHeap.Get(), _timestampReadback.Get(),
+                                                     _barrierLog, _validationLog);
 
         // ImGui DX12 init
         _srvAlloc.heap = _srvHeap.Get();
@@ -524,6 +567,10 @@ public:
 
     ~Dx12Device() override {
         waitIdle();
+        if (_timestampReadback && _timestampMapped) {
+            _timestampReadback->Unmap(0, nullptr);
+            _timestampMapped = nullptr;
+        }
         ImGui_ImplDX12_Shutdown();
         ImGui_ImplSDL3_Shutdown();
         if (_fenceEvent) CloseHandle(_fenceEvent);
@@ -696,6 +743,13 @@ public:
             _fence->SetEventOnCompletion(_slotFenceValues[_frameSlot], _fenceEvent);
             WaitForSingleObject(_fenceEvent, INFINITE);
         }
+        if (_timestampMapped && _timestampFreq > 0 && _slotHasTimestamp[_frameSlot]) {
+            const uint64_t t0 = _timestampMapped[_frameSlot * 2];
+            const uint64_t t1 = _timestampMapped[_frameSlot * 2 + 1];
+            if (t1 >= t0) {
+                _lastGpuFrameMs = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(_timestampFreq);
+            }
+        }
         dxCheck(_allocs[_frameSlot]->Reset(), "CommandAllocator::Reset");
         dxCheck(_cmdListRaw->Reset(_allocs[_frameSlot].Get(), nullptr), "CommandList::Reset");
         _barrierLog.clear();
@@ -710,6 +764,7 @@ public:
         ++_fenceValue;
         _queue->Signal(_fence.Get(), _fenceValue);
         _slotFenceValues[_frameSlot] = _fenceValue;
+        if (_timestampHeap) _slotHasTimestamp[_frameSlot] = true;
         _frameSlot = (_frameSlot + 1) % static_cast<uint32_t>(_maxInFlight);
     }
 
@@ -719,7 +774,7 @@ public:
         ImGui::NewFrame();
     }
 
-    double lastGpuFrameMs() const noexcept override { return 0.0; }
+    double lastGpuFrameMs() const noexcept override { return _lastGpuFrameMs; }
     std::vector<std::string> consumeBarrierLog() override { return _barrierLog; }
     std::vector<std::string> consumeValidationLog() override {
         auto out = std::move(_validationLog);
@@ -776,6 +831,12 @@ private:
     HANDLE _fenceEvent = nullptr;
     uint64_t _fenceValue = 0;
     std::array<uint64_t, kMaxFramesInFlight> _slotFenceValues{};
+    ComPtr<ID3D12QueryHeap> _timestampHeap;
+    ComPtr<ID3D12Resource> _timestampReadback;
+    const uint64_t* _timestampMapped = nullptr;
+    UINT64 _timestampFreq = 0;
+    std::array<bool, kMaxFramesInFlight> _slotHasTimestamp{};
+    double _lastGpuFrameMs = 0.0;
     std::array<std::unique_ptr<Dx12Buffer>, kMaxFramesInFlight> _uniformRings;
     std::array<Dx12Buffer*, kMaxFramesInFlight> _uniformRingPtrs{};
     std::unique_ptr<Dx12Swapchain> _swapchain;

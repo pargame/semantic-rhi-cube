@@ -323,11 +323,12 @@ public:
     VulkanCommandList(VkDevice dev, VulkanSwapchain* sc, VkPipelineLayout pipeLayout,
                       VkDescriptorSet* sceneSets, VkDescriptorSet* postSets,
                       VulkanBuffer** uniformRings, size_t minUboAlign,
-                      VkSampler linSamp, VkSampler nearSamp,
+                      VkSampler linSamp, VkSampler nearSamp, VkQueryPool timestampPool,
                       std::vector<std::string>& barrierLog, std::vector<std::string>& validationLog)
         : _device(dev), _swapchain(sc), _pipeLayout(pipeLayout),
           _sceneSets(sceneSets), _postSets(postSets), _uniformRings(uniformRings), _minUboAlign(minUboAlign),
-          _linSamp(linSamp), _nearSamp(nearSamp), _barrierLog(barrierLog), _validationLog(validationLog) {}
+          _linSamp(linSamp), _nearSamp(nearSamp), _timestampPool(timestampPool),
+          _barrierLog(barrierLog), _validationLog(validationLog) {}
 
     void reset(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t swapImgIdx) {
         _cmd = cmd;
@@ -341,9 +342,16 @@ public:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkCheck(vkBeginCommandBuffer(_cmd, &bi), "vkBeginCommandBuffer");
+        if (_timestampPool) {
+            vkCmdResetQueryPool(_cmd, _timestampPool, _frameSlot * 2, 2);
+            vkCmdWriteTimestamp(_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _timestampPool, _frameSlot * 2);
+        }
     }
 
     void end() override {
+        if (_timestampPool) {
+            vkCmdWriteTimestamp(_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _timestampPool, _frameSlot * 2 + 1);
+        }
         vkCheck(vkEndCommandBuffer(_cmd), "vkEndCommandBuffer");
     }
 
@@ -522,6 +530,7 @@ private:
     size_t _minUboAlign;
     VkSampler _linSamp;
     VkSampler _nearSamp;
+    VkQueryPool _timestampPool = VK_NULL_HANDLE;
     std::vector<std::string>& _barrierLog;
     std::vector<std::string>& _validationLog;
     VkCommandBuffer _cmd = VK_NULL_HANDLE;
@@ -685,10 +694,25 @@ public:
         _postVertMod  = createShaderModule("post.vert.spv");
         _postFragMod  = createShaderModule("post.frag.spv");
 
+        if (_physProps.limits.timestampPeriod > 0.0f) {
+            uint32_t qCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(_phys, &qCount, nullptr);
+            std::vector<VkQueueFamilyProperties> qProps(qCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(_phys, &qCount, qProps.data());
+            if (_qFamily < qCount && qProps[_qFamily].timestampValidBits > 0) {
+                VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qpci.queryCount = kMaxFramesInFlight * 2;
+                if (vkCreateQueryPool(_device, &qpci, nullptr, &_timestampPool) != VK_SUCCESS) {
+                    _timestampPool = VK_NULL_HANDLE;
+                }
+            }
+        }
+
         size_t minAlign = std::max<size_t>(256, static_cast<size_t>(_physProps.limits.minUniformBufferOffsetAlignment));
         _cmdList = std::make_unique<VulkanCommandList>(
             _device, _swapchain.get(), _pipeLayout, _sceneSets.data(), _postSets.data(), _uniformRingPtrs.data(),
-            minAlign, _linSampler, _nearSampler, _barrierLog, _validationLog);
+            minAlign, _linSampler, _nearSampler, _timestampPool, _barrierLog, _validationLog);
 
         // ImGui Vulkan init
         VkDescriptorPoolSize imguiPoolSizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
@@ -738,6 +762,7 @@ public:
             vkDestroySemaphore(_device, _imgAvailSems[i], nullptr);
             vkDestroyFence(_device, _inFlightFences[i], nullptr);
         }
+        if (_timestampPool) vkDestroyQueryPool(_device, _timestampPool, nullptr);
         vkDestroyCommandPool(_device, _cmdPool, nullptr);
         _swapchain.reset();
         vkDestroyDevice(_device, nullptr);
@@ -913,6 +938,15 @@ public:
 
     ICommandList* beginFrame() override {
         vkCheck(vkWaitForFences(_device, 1, &_inFlightFences[_frameSlot], VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        if (_timestampPool && _slotHasTimestamp[_frameSlot]) {
+            uint64_t ts[2] = {};
+            if (vkGetQueryPoolResults(_device, _timestampPool, _frameSlot * 2, 2,
+                                      sizeof(ts), ts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0]) {
+                _lastGpuFrameMs = static_cast<double>(ts[1] - ts[0]) *
+                                  static_cast<double>(_physProps.limits.timestampPeriod) * 1e-6;
+            }
+        }
         VkResult r = vkAcquireNextImageKHR(_device, _swapchain->handle(), UINT64_MAX,
                                            _imgAvailSems[_frameSlot], VK_NULL_HANDLE, &_currentSwapImg);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -942,6 +976,7 @@ public:
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &sigSem;
         vkCheck(vkQueueSubmit(_queue, 1, &si, _inFlightFences[_frameSlot]), "vkQueueSubmit");
+        if (_timestampPool) _slotHasTimestamp[_frameSlot] = true;
 
         VkSwapchainKHR sc = _swapchain->handle();
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -965,7 +1000,7 @@ public:
         ImGui::NewFrame();
     }
 
-    double lastGpuFrameMs() const noexcept override { return 0.0; }
+    double lastGpuFrameMs() const noexcept override { return _lastGpuFrameMs; }
     std::vector<std::string> consumeBarrierLog() override { return _barrierLog; }
     std::vector<std::string> consumeValidationLog() override {
         auto out = std::move(_validationLog);
@@ -1088,6 +1123,9 @@ private:
     VkDevice _device = VK_NULL_HANDLE;
     VkQueue _queue = VK_NULL_HANDLE;
     VkCommandPool _cmdPool = VK_NULL_HANDLE;
+    VkQueryPool _timestampPool = VK_NULL_HANDLE;
+    std::array<bool, kMaxFramesInFlight> _slotHasTimestamp{};
+    double _lastGpuFrameMs = 0.0;
     std::array<VkCommandBuffer, kMaxFramesInFlight> _cmdBufs{};
     std::array<VkSemaphore, kMaxFramesInFlight> _imgAvailSems{};
     std::array<VkFence, kMaxFramesInFlight> _inFlightFences{};
