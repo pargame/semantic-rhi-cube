@@ -98,8 +98,14 @@ private:
         double dt = std::chrono::duration<double>(now - _lastFrameTime).count();
         _lastFrameTime = now;
         if (dt > 0.0) {
-            _telemetry.cpuFrameMs = dt * 1000.0;
-            _telemetry.fps = _telemetry.fps * 0.9 + (1.0 / dt) * 0.1;
+            _fpsAccumSec += dt;
+            ++_fpsAccumFrames;
+            if (_fpsAccumSec >= 0.25 || _telemetry.fps == 0.0) {
+                _telemetry.fps = static_cast<double>(_fpsAccumFrames) / _fpsAccumSec;
+                _telemetry.cpuFrameMs = (_fpsAccumSec / static_cast<double>(_fpsAccumFrames)) * 1000.0;
+                _fpsAccumSec = 0.0;
+                _fpsAccumFrames = 0;
+            }
         }
         if (!_settings.paused) {
             // Clamp so a long stall (e.g. resuming from minimize) does not jump the rotation.
@@ -517,7 +523,7 @@ private:
         if (ImGui::CollapsingHeader("Stage 9: Temporal Isolation & VSync", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::SliderInt("In-Flight Frame Slots", &_settings.maxInFlight, 1, 3);
             ImGui::Checkbox("VSync (Display Sync)", &_settings.vsync);
-            ImGui::Text("FPS: %.1f | CPU: %.2f ms | GPU: %.2f ms",
+            ImGui::Text("FPS: %6.1f | CPU: %5.2f ms | GPU: %5.2f ms",
                         _telemetry.fps, _telemetry.cpuFrameMs, _telemetry.gpuFrameMs);
         }
 
@@ -545,4 +551,6 @@ private:
     double _angle = 0.0;
     bool _dragging = false;
     std::chrono::steady_clock::time_point _lastFrameTime;
+    double _fpsAccumSec = 0.0;
+    uint32_t _fpsAccumFrames = 0;
 };
