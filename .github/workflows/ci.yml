@@ -67,7 +67,7 @@ jobs:
         run: |
           $pkg = "semantic-rhi-cube-windows-x64"
           cmake --install build --config Release --prefix "dist\$pkg"
-          foreach ($f in @("semantic_rhi_cube.exe", "SDL3.dll", "shaders\scene.vert.spv", "shaders\post.frag.spv")) {
+          foreach ($f in @("semantic_rhi_cube.exe", "SDL3.dll", "Launch-DX12.cmd", "Launch-Vulkan.cmd", "shaders\scene.vert.spv", "shaders\post.frag.spv")) {
             if (!(Test-Path "dist\$pkg\$f")) { Write-Error "missing $f"; exit 1 }
           }
           Compress-Archive -Path "dist\$pkg" -DestinationPath "$pkg.zip"

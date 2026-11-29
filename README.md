@@ -44,7 +44,7 @@ cmake --build build
 | OS | 파일 | 실행 |
 |---|---|---|
 | macOS (arm64) | `semantic-rhi-cube-macos-arm64.zip` | 압축 해제 후 `semantic_rhi_cube.app` 더블클릭 (`libSDL3` 내장, ad-hoc 서명) |
-| Windows (x64) | `semantic-rhi-cube-windows-x64.zip` | `semantic_rhi_cube.exe` 더블클릭 (콘솔 창 없음, `SDL3.dll`·`shaders/` 동봉) |
+| Windows (x64) | `semantic-rhi-cube-windows-x64.zip` | `Launch-DX12.cmd` / `Launch-Vulkan.cmd` 또는 `semantic_rhi_cube.exe`(기본 DX12) 더블클릭 (`SDL3.dll`·`shaders/` 동봉) |
 | Linux (x64) | `semantic-rhi-cube-linux-x64.tar.gz` | `semantic_rhi_cube` 실행 또는 `./install-desktop-entry.sh`로 앱 메뉴 등록 |
 
 - macOS는 공증(notarization)되지 않은 빌드이므로 첫 실행 시 우클릭 → **열기**, 또는 `xattr -dr com.apple.quarantine semantic_rhi_cube.app`가 필요할 수 있습니다.
