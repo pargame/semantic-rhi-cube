@@ -417,7 +417,7 @@ private:
                 }
                 if (ImGui::Button(preset.label)) _settings.applyPreset(preset);
             }
-            ImGui::TextDisabled("Presets keep rotation, camera and frame pacing.");
+            ImGui::TextDisabled("Default resets all; others keep camera & pacing.");
         }
 
         // Stage 0 Live Monitor

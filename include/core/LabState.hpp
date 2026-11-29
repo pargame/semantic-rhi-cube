@@ -104,12 +104,13 @@ inline constexpr std::array<IntOption, 3> kQuantizeOptions = {{
 struct LabPreset {
     const char* label;
     void (*apply)(LabSettings&);
+    bool resetAll = false;
 };
 
 // Applied on top of LabSettings{} defaults. The two glass presets also set a camera angle because
 // the sorting/blending artifact they demonstrate is only visible from that view.
 inline constexpr std::array<LabPreset, 10> kLabPresets = {{
-    {"Default",            [](LabSettings&) {}},
+    {"Default",            [](LabSettings&) {}, true},
     {"4. Culling Off",     [](LabSettings& s) { s.cullMode = 0; s.wireframe = true; }},
     {"5. Aliasing",        [](LabSettings& s) { s.sampleCount = 1; s.pixelScale = 6; }},
     {"6. Z-Test Broken",   [](LabSettings& s) { s.depthTest = false; }},
@@ -146,14 +147,16 @@ inline constexpr std::array<LabPreset, 10> kLabPresets = {{
 // unless the preset itself overrides them.
 inline void LabSettings::applyPreset(const LabPreset& preset) {
     LabSettings next{};
-    next.paused = paused;
-    next.rotationSpeed = rotationSpeed;
-    next.cameraYaw = cameraYaw;
-    next.cameraPitch = cameraPitch;
-    next.cameraDistance = cameraDistance;
-    next.fovDeg = fovDeg;
-    next.maxInFlight = maxInFlight;
-    next.vsync = vsync;
+    if (!preset.resetAll) {
+        next.paused = paused;
+        next.rotationSpeed = rotationSpeed;
+        next.cameraYaw = cameraYaw;
+        next.cameraPitch = cameraPitch;
+        next.cameraDistance = cameraDistance;
+        next.fovDeg = fovDeg;
+        next.maxInFlight = maxInFlight;
+        next.vsync = vsync;
+    }
     preset.apply(next);
     *this = next;
 }
