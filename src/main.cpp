@@ -91,12 +91,19 @@ int main(int argc, char** argv) {
         LabApp app(window, std::move(device));
 
         bool running = true;
+        bool minimized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
         int frames = 0;
+        auto dispatch = [&](const SDL_Event& ev) {
+            if (ev.type == SDL_EVENT_WINDOW_MINIMIZED) minimized = true;
+            if (ev.type == SDL_EVENT_WINDOW_RESTORED || ev.type == SDL_EVENT_WINDOW_MAXIMIZED) minimized = false;
+            if (!app.handleEvent(ev)) running = false;
+        };
         while (running) {
             SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (!app.handleEvent(ev)) running = false;
-            }
+            // A minimized window has no drawable surface; block on events instead of spinning.
+            if (minimized && SDL_WaitEvent(&ev)) dispatch(ev);
+            while (SDL_PollEvent(&ev)) dispatch(ev);
+            if (!running || minimized) continue;
             app.tickAndRender();
             if (smokeTest && ++frames >= 5) {
                 running = false;

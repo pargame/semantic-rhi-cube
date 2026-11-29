@@ -201,15 +201,27 @@ private:
         }
     }
 
+    // Callers guarantee the device is idle. The previous swapchain is handed to the driver as
+    // oldSwapchain and destroyed (with its per-image views and present semaphores) only after the
+    // replacement exists; a zero-sized surface (minimized) keeps the current swapchain.
     void create(uint32_t w, uint32_t h, bool vsync) {
-        destroy();
-        _vsync = vsync;
-
         VkSurfaceCapabilitiesKHR caps{};
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_phys, _surface, &caps);
+        vkCheck(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_phys, _surface, &caps),
+                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+
+        VkExtent2D extent = caps.currentExtent;
+        if (extent.width == UINT32_MAX) {
+            extent = {std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                      std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
+        }
+        if (extent.width == 0 || extent.height == 0) {
+            if (!_swapchain) throw std::runtime_error("Vulkan surface has zero extent at startup");
+            return;
+        }
 
         uint32_t fmtCount = 0;
         vkGetPhysicalDeviceSurfaceFormatsKHR(_phys, _surface, &fmtCount, nullptr);
+        if (fmtCount == 0) throw std::runtime_error("Vulkan surface reports no formats");
         std::vector<VkSurfaceFormatKHR> fmts(fmtCount);
         vkGetPhysicalDeviceSurfaceFormatsKHR(_phys, _surface, &fmtCount, fmts.data());
 
@@ -225,8 +237,6 @@ private:
                 if (f.format == VK_FORMAT_R8G8B8A8_UNORM) { chosen = f; break; }
             }
         }
-        _vkFormat = chosen.format;
-
         uint32_t pmCount = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(_phys, _surface, &pmCount, nullptr);
         std::vector<VkPresentModeKHR> pms(pmCount);
@@ -240,11 +250,6 @@ private:
             }
         }
 
-        _extent = {
-            std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width),
-            std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height)
-        };
-
         uint32_t imgCount = std::max(caps.minImageCount + 1, 3u);
         if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
@@ -253,7 +258,7 @@ private:
         ci.minImageCount = imgCount;
         ci.imageFormat = chosen.format;
         ci.imageColorSpace = chosen.colorSpace;
-        ci.imageExtent = _extent;
+        ci.imageExtent = extent;
         ci.imageArrayLayers = 1;
         ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -261,8 +266,15 @@ private:
         ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         ci.presentMode = chosenPm;
         ci.clipped = VK_TRUE;
+        ci.oldSwapchain = _swapchain;
 
-        vkCheck(vkCreateSwapchainKHR(_device, &ci, nullptr, &_swapchain), "vkCreateSwapchainKHR");
+        VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
+        vkCheck(vkCreateSwapchainKHR(_device, &ci, nullptr, &newSwapchain), "vkCreateSwapchainKHR");
+        destroy();
+        _swapchain = newSwapchain;
+        _vkFormat = chosen.format;
+        _extent = extent;
+        _vsync = vsync;
 
         uint32_t realCount = 0;
         vkGetSwapchainImagesKHR(_device, _swapchain, &realCount, nullptr);
@@ -541,31 +553,13 @@ public:
 #ifdef __APPLE__
         ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
 #endif
-        vkCheck(vkCreateInstance(&ici, nullptr, &_instance), "vkCreateInstance");
+        vkCheck(vkCreateInstance(&ici, nullptr, &_instance), "vkCreateInstance (requires a Vulkan 1.3 loader/driver)");
 
         if (!SDL_Vulkan_CreateSurface(_window, _instance, nullptr, &_surface)) {
             throw std::runtime_error(std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError());
         }
 
-        uint32_t gpuCount = 0;
-        vkEnumeratePhysicalDevices(_instance, &gpuCount, nullptr);
-        std::vector<VkPhysicalDevice> gpus(gpuCount);
-        vkEnumeratePhysicalDevices(_instance, &gpuCount, gpus.data());
-        _phys = gpus[0];
-        vkGetPhysicalDeviceProperties(_phys, &_physProps);
-
-        uint32_t qCount = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(_phys, &qCount, nullptr);
-        std::vector<VkQueueFamilyProperties> qProps(qCount);
-        vkGetPhysicalDeviceQueueFamilyProperties(_phys, &qCount, qProps.data());
-        for (uint32_t i = 0; i < qCount; ++i) {
-            VkBool32 present = VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(_phys, i, _surface, &present);
-            if ((qProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
-                _qFamily = i;
-                break;
-            }
-        }
+        selectPhysicalDevice();
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -574,12 +568,13 @@ public:
         qci.pQueuePriorities = &prio;
 
         std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-#ifdef __APPLE__
-        devExts.push_back("VK_KHR_portability_subset");
-#endif
+        if (_hasPortabilitySubset) devExts.push_back("VK_KHR_portability_subset");
 
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(_phys, &supported);
+        _supportsWireframe = (supported.fillModeNonSolid == VK_TRUE);
         VkPhysicalDeviceFeatures feats{};
-        feats.fillModeNonSolid = VK_TRUE;
+        feats.fillModeNonSolid = supported.fillModeNonSolid;
 
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         f13.synchronization2 = VK_TRUE;
@@ -757,6 +752,7 @@ public:
         info.memoryTopology = "Host-Visible Coherent Buffers + Device-Local Images";
         info.barrierModel = "Explicit VkImageMemoryBarrier2 (Sync2)";
         info.supportsValidationPanel = true;
+        info.supportsWireframe = _supportsWireframe;
         info.maxTextureSize = _physProps.limits.maxImageDimension2D;
         return info;
     }
@@ -844,7 +840,8 @@ public:
         vp.scissorCount = 1;
 
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.polygonMode = (desc.fillMode == FillMode::Wireframe) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        rs.polygonMode = (desc.fillMode == FillMode::Wireframe && _supportsWireframe)
+            ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
         rs.cullMode = toVkCull(desc.cullMode);
         rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rs.lineWidth = 1.0f;
@@ -915,15 +912,15 @@ public:
     void waitIdle() override { vkDeviceWaitIdle(_device); }
 
     ICommandList* beginFrame() override {
-        vkWaitForFences(_device, 1, &_inFlightFences[_frameSlot], VK_TRUE, UINT64_MAX);
+        vkCheck(vkWaitForFences(_device, 1, &_inFlightFences[_frameSlot], VK_TRUE, UINT64_MAX), "vkWaitForFences");
         VkResult r = vkAcquireNextImageKHR(_device, _swapchain->handle(), UINT64_MAX,
                                            _imgAvailSems[_frameSlot], VK_NULL_HANDLE, &_currentSwapImg);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            int w = 0, h = 0;
-            SDL_GetWindowSizeInPixels(_window, &w, &h);
-            if (w > 0 && h > 0) _swapchain->resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+            // Nothing was signaled; recreate and skip this frame (the app re-syncs its targets).
+            recreateSwapchainFromWindow();
             return nullptr;
         }
+        if (r != VK_SUBOPTIMAL_KHR) vkCheck(r, "vkAcquireNextImageKHR"); // e.g. SURFACE_LOST, DEVICE_LOST
         vkResetFences(_device, 1, &_inFlightFences[_frameSlot]);
         vkResetCommandBuffer(_cmdBufs[_frameSlot], 0);
         _barrierLog.clear();
@@ -954,13 +951,12 @@ public:
         pi.pSwapchains = &sc;
         pi.pImageIndices = &_currentSwapImg;
         VkResult pr = vkQueuePresentKHR(_queue, &pi);
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
-            int w = 0, h = 0;
-            SDL_GetWindowSizeInPixels(_window, &w, &h);
-            if (w > 0 && h > 0) _swapchain->resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
-        }
-
         _frameSlot = (_frameSlot + 1) % static_cast<uint32_t>(_maxInFlight);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+            recreateSwapchainFromWindow();
+        } else {
+            vkCheck(pr, "vkQueuePresentKHR");
+        }
     }
 
     void beginImGuiFrame() override {
@@ -978,6 +974,76 @@ public:
     }
 
 private:
+    void recreateSwapchainFromWindow() {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(_window, &w, &h);
+        if (w > 0 && h > 0) _swapchain->resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    }
+
+    // Picks a GPU that supports Vulkan 1.3 dynamicRendering + synchronization2, VK_KHR_swapchain and
+    // a graphics queue that can present to the window surface; discrete GPUs are preferred.
+    void selectPhysicalDevice() {
+        uint32_t gpuCount = 0;
+        vkEnumeratePhysicalDevices(_instance, &gpuCount, nullptr);
+        if (gpuCount == 0) throw std::runtime_error("No Vulkan-capable GPU found");
+        std::vector<VkPhysicalDevice> gpus(gpuCount);
+        vkEnumeratePhysicalDevices(_instance, &gpuCount, gpus.data());
+
+        int bestScore = -1;
+        std::string rejected;
+        for (VkPhysicalDevice gpu : gpus) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(gpu, &props);
+            auto reject = [&](const char* why) {
+                rejected += std::string("\n  ") + props.deviceName + ": " + why;
+            };
+
+            if (props.apiVersion < VK_API_VERSION_1_3) { reject("Vulkan 1.3 not supported"); continue; }
+
+            VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &f13;
+            vkGetPhysicalDeviceFeatures2(gpu, &f2);
+            if (!f13.dynamicRendering || !f13.synchronization2) {
+                reject("dynamicRendering/synchronization2 not supported");
+                continue;
+            }
+
+            uint32_t extCount = 0;
+            vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extCount, nullptr);
+            std::vector<VkExtensionProperties> extProps(extCount);
+            vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extCount, extProps.data());
+            auto hasExt = [&](const char* name) {
+                return std::any_of(extProps.begin(), extProps.end(),
+                                   [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+            };
+            if (!hasExt(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { reject("VK_KHR_swapchain missing"); continue; }
+
+            uint32_t qCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qCount, nullptr);
+            std::vector<VkQueueFamilyProperties> qProps(qCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qCount, qProps.data());
+            uint32_t qFamily = UINT32_MAX;
+            for (uint32_t i = 0; i < qCount; ++i) {
+                VkBool32 present = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, _surface, &present);
+                if ((qProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) { qFamily = i; break; }
+            }
+            if (qFamily == UINT32_MAX) { reject("no graphics queue can present to this window"); continue; }
+
+            int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 2
+                      : (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 1 : 0;
+            if (score > bestScore) {
+                bestScore = score;
+                _phys = gpu;
+                _physProps = props;
+                _qFamily = qFamily;
+                _hasPortabilitySubset = hasExt("VK_KHR_portability_subset");
+            }
+        }
+        if (bestScore < 0) throw std::runtime_error("No suitable Vulkan GPU:" + rejected);
+    }
+
     std::unique_ptr<VulkanBuffer> createHostBuffer(VkBufferUsageFlags usage, size_t size) {
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = size;
@@ -1017,6 +1083,8 @@ private:
     VkPhysicalDevice _phys = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties _physProps{};
     uint32_t _qFamily = 0;
+    bool _hasPortabilitySubset = false;
+    bool _supportsWireframe = false;
     VkDevice _device = VK_NULL_HANDLE;
     VkQueue _queue = VK_NULL_HANDLE;
     VkCommandPool _cmdPool = VK_NULL_HANDLE;

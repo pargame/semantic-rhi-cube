@@ -131,6 +131,12 @@ public:
         _boundIndexBuffer = nil;
     }
 
+    // Drops a frame that was begun but never submitted (e.g. an exception mid-recording).
+    void abandon() {
+        if (_encoder) [_encoder endEncoding];
+        reset(nil, nil);
+    }
+
     void begin() override {}
     void end() override {}
 
@@ -417,7 +423,9 @@ public:
         if (count == _maxInFlight) return;
         waitIdle();
         _maxInFlight = count;
-        _inFlightSem = std::make_unique<std::counting_semaphore<3>>(_maxInFlight);
+        // In-flight completion handlers hold their own reference, so the old semaphore outlives
+        // any release() still executing on the Metal completion thread.
+        _inFlightSem = std::make_shared<InFlightSemaphore>(_maxInFlight);
     }
 
     int maxInFlight() const noexcept override { return _maxInFlight; }
@@ -441,7 +449,22 @@ public:
         }
     }
 
+    // Per-frame autorelease pool (nextDrawable, render pass descriptors, encoders, ImGui temporaries)
+    // and frame guard: if recording throws, the acquired in-flight slot is returned so a later
+    // waitIdle() cannot block forever.
+    void runFrame(const std::function<void()>& frame) override {
+        @autoreleasepool {
+            try {
+                frame();
+            } catch (...) {
+                abandonFrame();
+                throw;
+            }
+        }
+    }
+
     void waitIdle() override {
+        abandonFrame();
         for (int i = 0; i < _maxInFlight; ++i) {
             _inFlightSem->acquire();
         }
@@ -451,6 +474,7 @@ public:
     }
 
     ICommandList* beginFrame() override {
+        abandonFrame();
         _inFlightSem->acquire();
         _barrierLog.clear();
         _currentDrawable = [_swapchain->layer() nextDrawable];
@@ -458,6 +482,7 @@ public:
             _inFlightSem->release();
             return nullptr;
         }
+        _slotHeld = true;
         _currentCmdBuf = [_queue commandBuffer];
         _cmdList->reset(_currentCmdBuf, _currentDrawable);
         return _cmdList.get();
@@ -465,7 +490,7 @@ public:
 
     void endFrameAndPresent() override {
         if (!_currentCmdBuf || !_currentDrawable) return;
-        auto* sem = _inFlightSem.get();
+        std::shared_ptr<InFlightSemaphore> sem = _inFlightSem;
         auto* gpuMsAtomic = &_lastGpuFrameMsBits;
         [_currentCmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -478,6 +503,7 @@ public:
         }];
         [_currentCmdBuf presentDrawable:_currentDrawable];
         [_currentCmdBuf commit];
+        _slotHeld = false; // ownership of the slot passed to the completion handler
         _currentCmdBuf = nil;
         _currentDrawable = nil;
     }
@@ -506,6 +532,17 @@ public:
     }
 
 private:
+    using InFlightSemaphore = std::counting_semaphore<3>;
+
+    void abandonFrame() {
+        if (!_slotHeld) return;
+        _cmdList->abandon();
+        _currentCmdBuf = nil;
+        _currentDrawable = nil;
+        _slotHeld = false;
+        _inFlightSem->release();
+    }
+
     SDL_Window* _window = nullptr;
     SDL_MetalView _metalView = nullptr;
     id<MTLDevice> _device = nil;
@@ -516,7 +553,8 @@ private:
     std::unique_ptr<MetalSwapchain> _swapchain;
     std::unique_ptr<MetalCommandList> _cmdList;
     int _maxInFlight = 3;
-    std::unique_ptr<std::counting_semaphore<3>> _inFlightSem = std::make_unique<std::counting_semaphore<3>>(3);
+    std::shared_ptr<InFlightSemaphore> _inFlightSem = std::make_shared<InFlightSemaphore>(3);
+    bool _slotHeld = false;
     id<CAMetalDrawable> _currentDrawable = nil;
     id<MTLCommandBuffer> _currentCmdBuf = nil;
     std::atomic<uint64_t> _lastGpuFrameMsBits{0};

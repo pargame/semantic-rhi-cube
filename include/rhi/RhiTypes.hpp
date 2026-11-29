@@ -128,6 +128,7 @@ struct AdapterInfo {
     std::string memoryTopology;
     std::string barrierModel;
     bool        supportsValidationPanel = false;
+    bool        supportsWireframe = true; // Vulkan: VkPhysicalDeviceFeatures::fillModeNonSolid
     uint32_t    maxTextureSize = 0;
 };
 

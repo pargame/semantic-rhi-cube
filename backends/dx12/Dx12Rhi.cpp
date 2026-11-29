@@ -562,8 +562,15 @@ public:
             ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
             : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-        D3D12_RESOURCE_STATES initState = (desc.format == TextureFormat::Depth32F)
-            ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // Start each texture in the state it rests in between frames, so the first barrier after a
+        // (re)creation matches the declared `before` state: sampled single-sample color targets rest
+        // in ShaderRead (written in Pass 1, read in Pass 2), MSAA color in RenderTarget, depth in DepthWrite.
+        D3D12_RESOURCE_STATES initState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (desc.format == TextureFormat::Depth32F) {
+            initState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        } else if (desc.shaderRead && desc.sampleCount == 1) {
+            initState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
         D3D12_CLEAR_VALUE cv{};
         cv.Format = rd.Format;
         if (desc.format == TextureFormat::Depth32F) cv.DepthStencil.Depth = 1.0f;

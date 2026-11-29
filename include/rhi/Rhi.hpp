@@ -76,6 +76,10 @@ public:
     virtual void waitIdle() = 0;
 
     // Frame lifecycle
+    // Scope that wraps one whole frame (CPU tick + beginFrame..endFrameAndPresent). Backends may
+    // override it for per-frame resource scopes (Metal: @autoreleasepool) and to recover a frame
+    // aborted by an exception.
+    virtual void runFrame(const std::function<void()>& frame) { frame(); }
     virtual ICommandList* beginFrame() = 0;
     virtual void endFrameAndPresent() = 0;
     virtual void beginImGuiFrame() = 0;
