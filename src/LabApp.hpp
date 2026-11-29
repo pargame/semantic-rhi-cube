@@ -5,6 +5,7 @@
 #include <imgui_impl_sdl3.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -18,9 +19,8 @@
 
 class LabApp {
 public:
-    LabApp(SDL_Window* window, std::unique_ptr<rhi::IDevice> device)
-        : _window(window),
-          _device(std::move(device)),
+    explicit LabApp(std::unique_ptr<rhi::IDevice> device)
+        : _device(std::move(device)),
           _psoCache(_device.get()),
           _adapterInfo(_device->adapterInfo()),
           _lastFrameTime(std::chrono::steady_clock::now()) {
@@ -443,6 +443,9 @@ private:
                 ImGui::TreePop();
             }
             if (_adapterInfo.supportsValidationPanel && ImGui::TreeNode("Validation Messages")) {
+                if (!_adapterInfo.validationLayerActive) {
+                    ImGui::TextDisabled("Validation layer off: barrier self-checks only (Debug build or --validate).");
+                }
                 if (_telemetry.validationLog.empty()) ImGui::TextDisabled("No validation warnings.");
                 for (const auto& v : _telemetry.validationLog) ImGui::TextWrapped("%s", v.c_str());
                 ImGui::TreePop();
@@ -533,7 +536,6 @@ private:
         ImGui::End();
     }
 
-    SDL_Window* _window;
     std::unique_ptr<rhi::IDevice> _device;
     rhi::PipelineCache _psoCache;
     rhi::AdapterInfo _adapterInfo;

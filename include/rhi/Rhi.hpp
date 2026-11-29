@@ -117,6 +117,6 @@ private:
     std::unordered_map<PipelineDesc, std::unique_ptr<IPipelineState>, PipelineDescHash> _cache;
 };
 
-std::unique_ptr<IDevice> createRhiDevice(BackendKind kind, SDL_Window* window);
+std::unique_ptr<IDevice> createRhiDevice(BackendKind kind, SDL_Window* window, const DeviceOptions& options);
 
 } // namespace rhi

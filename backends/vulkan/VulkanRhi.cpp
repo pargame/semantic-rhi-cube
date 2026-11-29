@@ -24,6 +24,8 @@ namespace {
 
 constexpr uint32_t kMaxFramesInFlight = 3;
 constexpr size_t   kUniformRingSize   = 65536;
+constexpr size_t   kUniformRange      = 512; // dynamic-UBO descriptor range: max bytes per setUniform()
+constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
 
 void vkCheck(VkResult r, const char* msg) {
     if (r != VK_SUCCESS) {
@@ -151,13 +153,10 @@ private:
     PipelineDesc _desc;
 };
 
-class VulkanDevice;
-
 class VulkanSwapchain final : public ISwapchain {
 public:
-    VulkanSwapchain(VulkanDevice* owner, VkPhysicalDevice phys, VkDevice dev, VkSurfaceKHR surf,
-                    uint32_t qFamily, uint32_t w, uint32_t h)
-        : _owner(owner), _phys(phys), _device(dev), _surface(surf), _qFamily(qFamily) {
+    VulkanSwapchain(VkPhysicalDevice phys, VkDevice dev, VkSurfaceKHR surf, uint32_t w, uint32_t h)
+        : _phys(phys), _device(dev), _surface(surf) {
         create(w, h, true);
     }
     ~VulkanSwapchain() override { destroy(); }
@@ -300,11 +299,9 @@ private:
         }
     }
 
-    VulkanDevice* _owner;
     VkPhysicalDevice _phys;
     VkDevice _device;
     VkSurfaceKHR _surface;
-    uint32_t _qFamily;
     VkSwapchainKHR _swapchain = VK_NULL_HANDLE;
     VkFormat _vkFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D _extent{1, 1};
@@ -475,8 +472,15 @@ public:
     }
 
     void setUniform(const void* data, size_t size) override {
+        if (size > kUniformRange) {
+            throw std::runtime_error("Vulkan setUniform: " + std::to_string(size) +
+                                     " bytes exceeds the descriptor range of " + std::to_string(kUniformRange));
+        }
         size_t aligned = (size + _minUboAlign - 1) & ~(_minUboAlign - 1);
-        if (_uniformOffset + aligned > kUniformRingSize) _uniformOffset = 0;
+        // Wrapping would overwrite uniforms of earlier draws the GPU has not consumed yet.
+        if (_uniformOffset + aligned > kUniformRingSize) {
+            throw std::runtime_error("Vulkan uniform ring exhausted for this frame (64 KiB); raise kUniformRingSize");
+        }
         uint32_t dynOffset = static_cast<uint32_t>(_uniformOffset);
         std::memcpy(static_cast<char*>(_uniformRings[_frameSlot]->mapped()) + dynOffset, data, size);
         _uniformOffset += aligned;
@@ -542,7 +546,7 @@ private:
 
 class VulkanDevice final : public IDevice {
 public:
-    explicit VulkanDevice(SDL_Window* window) : _window(window) {
+    VulkanDevice(SDL_Window* window, const DeviceOptions& options) : _window(window) {
         VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         appInfo.pApplicationName = "SemanticRhiCube";
         appInfo.apiVersion = VK_API_VERSION_1_3;
@@ -550,19 +554,32 @@ public:
         Uint32 sdlExtCount = 0;
         const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&sdlExtCount);
         std::vector<const char*> exts(sdlExts, sdlExts + sdlExtCount);
-        exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #ifdef __APPLE__
         exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #endif
+
+        // The layer is optional: without the Vulkan SDK installed the app still runs, only without it.
+        std::vector<const char*> layers;
+        if (options.validation && hasInstanceLayer(kValidationLayer) &&
+            hasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+            layers.push_back(kValidationLayer);
+            exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            _validationActive = true;
+        } else if (options.validation) {
+            SDL_Log("Vulkan validation requested but %s is not installed; continuing without it.", kValidationLayer);
+        }
 
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &appInfo;
         ici.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         ici.ppEnabledExtensionNames = exts.data();
+        ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
+        ici.ppEnabledLayerNames = layers.data();
 #ifdef __APPLE__
         ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
 #endif
         vkCheck(vkCreateInstance(&ici, nullptr, &_instance), "vkCreateInstance (requires a Vulkan 1.3 loader/driver)");
+        if (_validationActive) createDebugMessenger();
 
         if (!SDL_Vulkan_CreateSurface(_window, _instance, nullptr, &_surface)) {
             throw std::runtime_error(std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError());
@@ -602,7 +619,7 @@ public:
 
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(_window, &w, &h);
-        _swapchain = std::make_unique<VulkanSwapchain>(this, _phys, _device, _surface, _qFamily,
+        _swapchain = std::make_unique<VulkanSwapchain>(_phys, _device, _surface,
                                                        static_cast<uint32_t>(w), static_cast<uint32_t>(h));
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -663,7 +680,7 @@ public:
             _uniformRingPtrs[i] = ub.get();
             _uniformRings[i] = std::move(ub);
 
-            VkDescriptorBufferInfo bi{_uniformRingPtrs[i]->handle(), 0, 512};
+            VkDescriptorBufferInfo bi{_uniformRingPtrs[i]->handle(), 0, kUniformRange};
             std::array<VkWriteDescriptorSet, 2> ws{};
             ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             ws[0].dstSet = _sceneSets[i];
@@ -767,6 +784,11 @@ public:
         _swapchain.reset();
         vkDestroyDevice(_device, nullptr);
         vkDestroySurfaceKHR(_instance, _surface, nullptr);
+        if (_debugMessenger) {
+            auto destroyFn = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                vkGetInstanceProcAddr(_instance, "vkDestroyDebugUtilsMessengerEXT"));
+            if (destroyFn) destroyFn(_instance, _debugMessenger, nullptr);
+        }
         vkDestroyInstance(_instance, nullptr);
     }
 
@@ -777,6 +799,7 @@ public:
         info.memoryTopology = "Host-Visible Coherent Buffers + Device-Local Images";
         info.barrierModel = "Explicit VkImageMemoryBarrier2 (Sync2)";
         info.supportsValidationPanel = true;
+        info.validationLayerActive = _validationActive;
         info.supportsWireframe = _supportsWireframe;
         info.maxTextureSize = _physProps.limits.maxImageDimension2D;
         return info;
@@ -1005,10 +1028,61 @@ public:
     std::vector<std::string> consumeValidationLog() override {
         auto out = std::move(_validationLog);
         _validationLog.clear();
+        std::lock_guard<std::mutex> lock(_layerLogMutex);
+        for (auto& m : _layerLog) out.push_back(std::move(m));
+        _layerLog.clear();
         return out;
     }
 
 private:
+    static bool hasInstanceLayer(const char* name) {
+        uint32_t count = 0;
+        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        std::vector<VkLayerProperties> props(count);
+        vkEnumerateInstanceLayerProperties(&count, props.data());
+        return std::any_of(props.begin(), props.end(),
+                           [&](const VkLayerProperties& p) { return std::strcmp(p.layerName, name) == 0; });
+    }
+
+    static bool hasInstanceExtension(const char* name) {
+        uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> props(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
+        return std::any_of(props.begin(), props.end(),
+                           [&](const VkExtensionProperties& p) { return std::strcmp(p.extensionName, name) == 0; });
+    }
+
+    // The layer may report from driver threads, so messages land in a mutex-guarded side log.
+    static VKAPI_ATTR VkBool32 VKAPI_CALL onValidationMessage(
+            VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+            const VkDebugUtilsMessengerCallbackDataEXT* data, void* userData) {
+        auto* self = static_cast<VulkanDevice*>(userData);
+        const char* tag = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "[VK Error] " : "[VK Warning] ";
+        std::string msg = std::string(tag) + (data && data->pMessage ? data->pMessage : "");
+        SDL_Log("%s", msg.c_str());
+        std::lock_guard<std::mutex> lock(self->_layerLogMutex);
+        if (self->_layerLog.size() < 64) self->_layerLog.push_back(std::move(msg));
+        return VK_FALSE;
+    }
+
+    void createDebugMessenger() {
+        auto createFn = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(_instance, "vkCreateDebugUtilsMessengerEXT"));
+        if (!createFn) return;
+        VkDebugUtilsMessengerCreateInfoEXT mci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        mci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                              VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                          VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                          VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        mci.pfnUserCallback = &VulkanDevice::onValidationMessage;
+        mci.pUserData = this;
+        if (createFn(_instance, &mci, nullptr, &_debugMessenger) != VK_SUCCESS) {
+            _debugMessenger = VK_NULL_HANDLE;
+        }
+    }
+
     void recreateSwapchainFromWindow() {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(_window, &w, &h);
@@ -1114,6 +1188,10 @@ private:
 
     SDL_Window* _window;
     VkInstance _instance = VK_NULL_HANDLE;
+    bool _validationActive = false;
+    VkDebugUtilsMessengerEXT _debugMessenger = VK_NULL_HANDLE;
+    std::mutex _layerLogMutex;
+    std::vector<std::string> _layerLog;
     VkSurfaceKHR _surface = VK_NULL_HANDLE;
     VkPhysicalDevice _phys = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties _physProps{};
@@ -1154,8 +1232,8 @@ private:
 
 } // namespace
 
-std::unique_ptr<IDevice> createVulkanDevice(SDL_Window* window) {
-    return std::make_unique<VulkanDevice>(window);
+std::unique_ptr<IDevice> createVulkanDevice(SDL_Window* window, const DeviceOptions& options) {
+    return std::make_unique<VulkanDevice>(window, options);
 }
 
 } // namespace rhi

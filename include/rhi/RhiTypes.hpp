@@ -128,8 +128,14 @@ struct AdapterInfo {
     std::string memoryTopology;
     std::string barrierModel;
     bool        supportsValidationPanel = false;
+    bool        validationLayerActive = false; // driver-side checker (Vulkan validation / D3D12 debug layer) is on
     bool        supportsWireframe = true; // Vulkan: VkPhysicalDeviceFeatures::fillModeNonSolid
     uint32_t    maxTextureSize = 0;
+};
+
+struct DeviceOptions {
+    // Request the API's validation layer; backends fall back silently when it is not installed.
+    bool validation = false;
 };
 
 struct ClearColor {

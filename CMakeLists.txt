@@ -68,7 +68,7 @@ if(ENABLE_DX12 AND WIN32)
 endif()
 
 add_library(imgui_lib STATIC ${IMGUI_SOURCES})
-target_include_directories(imgui_lib PUBLIC
+target_include_directories(imgui_lib SYSTEM PUBLIC
     ${imgui_SOURCE_DIR}
     ${imgui_SOURCE_DIR}/backends
 )
@@ -139,6 +139,13 @@ target_link_libraries(semantic_rhi_cube PRIVATE
     SDL3::SDL3
     imgui_lib
 )
+
+# Vulkan structs are value-initialized as {sType}, which -Wmissing-field-initializers flags on every call site.
+if(MSVC)
+    target_compile_options(semantic_rhi_cube PRIVATE /W4)
+else()
+    target_compile_options(semantic_rhi_cube PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-missing-field-initializers)
+endif()
 
 if(ENABLE_METAL AND APPLE)
     target_compile_definitions(semantic_rhi_cube PRIVATE RHI_ENABLE_METAL=1)

@@ -563,7 +563,8 @@ private:
 
 } // namespace
 
-std::unique_ptr<IDevice> createMetalDevice(SDL_Window* window) {
+// Metal API validation is toggled by the MTL_DEBUG_LAYER environment variable, not in code.
+std::unique_ptr<IDevice> createMetalDevice(SDL_Window* window, const DeviceOptions&) {
     return std::make_unique<MetalDevice>(window);
 }
 

@@ -1,5 +1,6 @@
 #include <SDL3/SDL.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -342,7 +343,10 @@ public:
 
     void setUniform(const void* data, size_t size) override {
         size_t aligned = (size + 255) & ~size_t(255);
-        if (_uniformOffset + aligned > kUniformRingSize) _uniformOffset = 0;
+        // Wrapping would overwrite uniforms of earlier draws the GPU has not consumed yet.
+        if (_uniformOffset + aligned > kUniformRingSize) {
+            throw std::runtime_error("DX12 uniform ring exhausted for this frame (64 KiB); raise kUniformRingSize");
+        }
         std::memcpy(static_cast<char*>(_uniformRings[_frameSlot]->mapped()) + _uniformOffset, data, size);
         D3D12_GPU_VIRTUAL_ADDRESS addr = _uniformRings[_frameSlot]->gpuAddress() + _uniformOffset;
         _uniformOffset += aligned;
@@ -404,7 +408,18 @@ struct SrvHeapAllocator {
 
 class Dx12Device final : public IDevice {
 public:
-    explicit Dx12Device(SDL_Window* window) : _window(window) {
+    Dx12Device(SDL_Window* window, const DeviceOptions& options) : _window(window) {
+        // Must be enabled before device creation; fails without the Graphics Tools optional feature.
+        if (options.validation) {
+            ComPtr<ID3D12Debug> debug;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+                debug->EnableDebugLayer();
+                _validationActive = true;
+            } else {
+                SDL_Log("D3D12 debug layer requested but unavailable (install Graphics Tools); continuing without it.");
+            }
+        }
+
         ComPtr<IDXGIFactory4> factory;
         dxCheck(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
 
@@ -421,6 +436,7 @@ public:
             }
         }
         if (!_device) throw std::runtime_error("Failed to create D3D12 device");
+        if (_validationActive && FAILED(_device.As(&_infoQueue))) _infoQueue.Reset();
 
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -583,6 +599,7 @@ public:
         info.memoryTopology = "Upload Heap Buffers + Default Heap Textures";
         info.barrierModel = "Explicit D3D12_RESOURCE_BARRIER";
         info.supportsValidationPanel = true;
+        info.validationLayerActive = _infoQueue != nullptr;
         info.maxTextureSize = 16384;
         return info;
     }
@@ -779,6 +796,20 @@ public:
     std::vector<std::string> consumeValidationLog() override {
         auto out = std::move(_validationLog);
         _validationLog.clear();
+        if (_infoQueue) {
+            const UINT64 count = _infoQueue->GetNumStoredMessages();
+            for (UINT64 i = 0; i < count && out.size() < 64; ++i) {
+                SIZE_T len = 0;
+                if (FAILED(_infoQueue->GetMessage(i, nullptr, &len)) || len == 0) continue;
+                std::vector<char> buf(len);
+                auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+                if (FAILED(_infoQueue->GetMessage(i, m, &len))) continue;
+                if (m->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue; // skip INFO / MESSAGE
+                const char* tag = (m->Severity == D3D12_MESSAGE_SEVERITY_WARNING) ? "[D3D12 Warning] " : "[D3D12 Error] ";
+                out.push_back(std::string(tag) + (m->pDescription ? m->pDescription : ""));
+            }
+            _infoQueue->ClearStoredMessages();
+        }
         return out;
     }
 
@@ -808,13 +839,15 @@ private:
         dxCheck(_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res)), "CreateUploadBuffer");
         void* mapped = nullptr;
         D3D12_RANGE rr{0, 0};
-        res->Map(0, &rr, &mapped);
+        dxCheck(res->Map(0, &rr, &mapped), "Map(UploadBuffer)");
         return std::make_unique<Dx12Buffer>(std::move(res), size, mapped);
     }
 
     SDL_Window* _window;
     std::string _adapterName = "Direct3D 12 GPU";
     ComPtr<ID3D12Device> _device;
+    bool _validationActive = false;
+    ComPtr<ID3D12InfoQueue> _infoQueue;
     ComPtr<ID3D12CommandQueue> _queue;
     ComPtr<ID3D12DescriptorHeap> _rtvHeap;
     ComPtr<ID3D12DescriptorHeap> _dsvHeap;
@@ -849,8 +882,8 @@ private:
 
 } // namespace
 
-std::unique_ptr<IDevice> createDx12Device(SDL_Window* window) {
-    return std::make_unique<Dx12Device>(window);
+std::unique_ptr<IDevice> createDx12Device(SDL_Window* window, const DeviceOptions& options) {
+    return std::make_unique<Dx12Device>(window, options);
 }
 
 } // namespace rhi

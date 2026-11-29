@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "LabApp.hpp"
@@ -10,25 +11,25 @@
 
 namespace rhi {
 #ifdef RHI_ENABLE_METAL
-std::unique_ptr<IDevice> createMetalDevice(SDL_Window* window);
+std::unique_ptr<IDevice> createMetalDevice(SDL_Window* window, const DeviceOptions& options);
 #endif
 #ifdef RHI_ENABLE_VULKAN
-std::unique_ptr<IDevice> createVulkanDevice(SDL_Window* window);
+std::unique_ptr<IDevice> createVulkanDevice(SDL_Window* window, const DeviceOptions& options);
 #endif
 #ifdef RHI_ENABLE_DX12
-std::unique_ptr<IDevice> createDx12Device(SDL_Window* window);
+std::unique_ptr<IDevice> createDx12Device(SDL_Window* window, const DeviceOptions& options);
 #endif
 
-std::unique_ptr<IDevice> createRhiDevice(BackendKind kind, SDL_Window* window) {
+std::unique_ptr<IDevice> createRhiDevice(BackendKind kind, SDL_Window* window, const DeviceOptions& options) {
     switch (kind) {
 #ifdef RHI_ENABLE_METAL
-        case BackendKind::Metal:      return createMetalDevice(window);
+        case BackendKind::Metal:      return createMetalDevice(window, options);
 #endif
 #ifdef RHI_ENABLE_VULKAN
-        case BackendKind::Vulkan:     return createVulkanDevice(window);
+        case BackendKind::Vulkan:     return createVulkanDevice(window, options);
 #endif
 #ifdef RHI_ENABLE_DX12
-        case BackendKind::Direct3D12: return createDx12Device(window);
+        case BackendKind::Direct3D12: return createDx12Device(window, options);
 #endif
         default:
             throw std::runtime_error("Requested RHI backend is not enabled in this build.");
@@ -47,12 +48,17 @@ int main(int argc, char** argv) {
 #endif
 
     bool smokeTest = false;
+    rhi::DeviceOptions deviceOptions{};
+#ifndef NDEBUG
+    deviceOptions.validation = true;
+#endif
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
         if (arg == "--metal")  backend = rhi::BackendKind::Metal;
         if (arg == "--vulkan") backend = rhi::BackendKind::Vulkan;
         if (arg == "--dx12")   backend = rhi::BackendKind::Direct3D12;
         if (arg == "--smoke")  smokeTest = true;
+        if (arg == "--validate") deviceOptions.validation = true;
     }
 
     SDL_SetAppMetadata("Semantic RHI Cube", "0.1.0", "io.github.pargame.SemanticRhiCube");
@@ -87,8 +93,8 @@ int main(int argc, char** argv) {
     ImGui::GetStyle().FrameRounding = 5.0f;
 
     try {
-        auto device = rhi::createRhiDevice(backend, window);
-        LabApp app(window, std::move(device));
+        auto device = rhi::createRhiDevice(backend, window, deviceOptions);
+        LabApp app(std::move(device));
 
         bool running = true;
         bool minimized = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;

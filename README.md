@@ -48,6 +48,7 @@ cmake --build build
 | Linux (x64) | `semantic-rhi-cube-linux-x64.tar.gz` | `semantic_rhi_cube` 실행 또는 `./install-desktop-entry.sh`로 앱 메뉴 등록 |
 
 - macOS는 공증(notarization)되지 않은 빌드이므로 첫 실행 시 우클릭 → **열기**, 또는 `xattr -dr com.apple.quarantine semantic_rhi_cube.app`가 필요할 수 있습니다.
+- `--validate`로 Vulkan validation layer / D3D12 debug layer를 켜서 실제 API 오용 메시지를 Validation 패널에 표시합니다(Debug 빌드는 기본 활성, 레이어가 설치돼 있지 않으면 끈 채로 실행).
 - 셰이더(`.spv`)는 `SDL_GetBasePath()` 기준(실행 파일 옆 `shaders/`, macOS 번들 `Contents/Resources/shaders/`)으로 탐색하므로 작업 디렉터리와 무관하게 실행됩니다. ImGui 레이아웃(`imgui.ini`)은 사용자 설정 디렉터리에 저장됩니다.
 
 로컬에서 동일한 패키지 레이아웃을 만들려면:
