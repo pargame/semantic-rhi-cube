@@ -825,9 +825,12 @@ public:
         ici.arrayLayers = 1;
         ici.samples = (desc.sampleCount == 4) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = (desc.format == TextureFormat::Depth32F)
-            ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-            : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (desc.shaderRead ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u));
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (desc.format != TextureFormat::Depth32F) {
+            usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            if (desc.shaderRead) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        }
+        ici.usage = usage;
 
         VkImage img = VK_NULL_HANDLE;
         vkCheck(vkCreateImage(_device, &ici, nullptr, &img), "vkCreateImage");
