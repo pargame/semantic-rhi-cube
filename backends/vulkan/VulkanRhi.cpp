@@ -303,11 +303,13 @@ public:
 class VulkanCommandList final : public ICommandList {
 public:
     VulkanCommandList(VkDevice dev, VulkanSwapchain* sc, VkPipelineLayout pipeLayout,
-                      VkDescriptorSet* frameSets, VulkanBuffer** uniformRings, size_t minUboAlign,
-                      VkSampler linSamp, VkSampler nearSamp, std::vector<std::string>& barrierLog)
+                      VkDescriptorSet* sceneSets, VkDescriptorSet* postSets,
+                      VulkanBuffer** uniformRings, size_t minUboAlign,
+                      VkSampler linSamp, VkSampler nearSamp,
+                      std::vector<std::string>& barrierLog, std::vector<std::string>& validationLog)
         : _device(dev), _swapchain(sc), _pipeLayout(pipeLayout),
-          _frameSets(frameSets), _uniformRings(uniformRings), _minUboAlign(minUboAlign),
-          _linSamp(linSamp), _nearSamp(nearSamp), _barrierLog(barrierLog) {}
+          _sceneSets(sceneSets), _postSets(postSets), _uniformRings(uniformRings), _minUboAlign(minUboAlign),
+          _linSamp(linSamp), _nearSamp(nearSamp), _barrierLog(barrierLog), _validationLog(validationLog) {}
 
     void reset(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t swapImgIdx) {
         _cmd = cmd;
@@ -337,6 +339,10 @@ public:
             img = vt->image();
             oldLayout = vt->currentLayout;
             if (vt->desc().format == TextureFormat::Depth32F) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && oldLayout != toVkLayout(before)) {
+                _validationLog.push_back(std::string("[Barrier Mismatch] ") + (label ? label : "") +
+                                         " declared before=" + toString(before));
+            }
             vt->currentLayout = toVkLayout(after);
         } else {
             img = _swapchain->image(_swapImgIdx);
@@ -345,7 +351,8 @@ public:
         }
 
         VkImageLayout newLayout = toVkLayout(after);
-        if (oldLayout == newLayout && before == after) return;
+        // Preserve DepthWrite->DepthWrite WAW barrier across frames
+        if (oldLayout == newLayout && before == after && after != ResourceState::DepthWrite) return;
 
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -448,11 +455,13 @@ public:
         std::memcpy(static_cast<char*>(_uniformRings[_frameSlot]->mapped()) + dynOffset, data, size);
         _uniformOffset += aligned;
 
+        VkDescriptorSet set = (_boundPassKind == ShaderPassKind::Scene) ? _sceneSets[_frameSlot] : _postSets[_frameSlot];
         vkCmdBindDescriptorSets(_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipeLayout,
-                                0, 1, &_frameSets[_frameSlot], 1, &dynOffset);
+                                0, 1, &set, 1, &dynOffset);
     }
 
     void setTexture(ITexture* texture, SamplerKind sampler) override {
+        // Updates dedicated Pass 2 descriptor set BEFORE it is bound by Pass 2 setUniform()
         auto* vt = static_cast<VulkanTexture*>(texture);
         VkDescriptorImageInfo ii{};
         ii.sampler = (sampler == SamplerKind::NearestClamp) ? _nearSamp : _linSamp;
@@ -460,7 +469,7 @@ public:
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = _frameSets[_frameSlot];
+        w.dstSet = _postSets[_frameSlot];
         w.dstBinding = 1;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -489,12 +498,14 @@ private:
     VkDevice _device;
     VulkanSwapchain* _swapchain;
     VkPipelineLayout _pipeLayout;
-    VkDescriptorSet* _frameSets;
+    VkDescriptorSet* _sceneSets;
+    VkDescriptorSet* _postSets;
     VulkanBuffer** _uniformRings;
     size_t _minUboAlign;
     VkSampler _linSamp;
     VkSampler _nearSamp;
     std::vector<std::string>& _barrierLog;
+    std::vector<std::string>& _validationLog;
     VkCommandBuffer _cmd = VK_NULL_HANDLE;
     uint32_t _frameSlot = 0;
     uint32_t _swapImgIdx = 0;
@@ -619,11 +630,11 @@ public:
         vkCheck(vkCreatePipelineLayout(_device, &plci, nullptr, &_pipeLayout), "vkCreatePipelineLayout");
 
         std::array<VkDescriptorPoolSize, 2> poolSizes = {{
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kMaxFramesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kMaxFramesInFlight * 2},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight * 4}
         }};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = kMaxFramesInFlight;
+        dpci.maxSets = kMaxFramesInFlight * 2;
         dpci.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
         dpci.pPoolSizes = poolSizes.data();
         vkCheck(vkCreateDescriptorPool(_device, &dpci, nullptr, &_dsPool), "vkCreateDescriptorPool");
@@ -634,7 +645,8 @@ public:
         dsai.descriptorPool = _dsPool;
         dsai.descriptorSetCount = kMaxFramesInFlight;
         dsai.pSetLayouts = layouts.data();
-        vkCheck(vkAllocateDescriptorSets(_device, &dsai, _frameSets.data()), "vkAllocateDescriptorSets");
+        vkCheck(vkAllocateDescriptorSets(_device, &dsai, _sceneSets.data()), "vkAllocateDescriptorSets(scene)");
+        vkCheck(vkAllocateDescriptorSets(_device, &dsai, _postSets.data()), "vkAllocateDescriptorSets(post)");
 
         for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
             auto ub = createHostBuffer(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, kUniformRingSize);
@@ -642,13 +654,16 @@ public:
             _uniformRings[i] = std::move(ub);
 
             VkDescriptorBufferInfo bi{_uniformRingPtrs[i]->handle(), 0, 512};
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = _frameSets[i];
-            w.dstBinding = 0;
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            w.pBufferInfo = &bi;
-            vkUpdateDescriptorSets(_device, 1, &w, 0, nullptr);
+            std::array<VkWriteDescriptorSet, 2> ws{};
+            ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            ws[0].dstSet = _sceneSets[i];
+            ws[0].dstBinding = 0;
+            ws[0].descriptorCount = 1;
+            ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            ws[0].pBufferInfo = &bi;
+            ws[1] = ws[0];
+            ws[1].dstSet = _postSets[i];
+            vkUpdateDescriptorSets(_device, 2, ws.data(), 0, nullptr);
         }
 
         // Fixed samplers
@@ -671,8 +686,8 @@ public:
 
         size_t minAlign = std::max<size_t>(256, static_cast<size_t>(_physProps.limits.minUniformBufferOffsetAlignment));
         _cmdList = std::make_unique<VulkanCommandList>(
-            _device, _swapchain.get(), _pipeLayout, _frameSets.data(), _uniformRingPtrs.data(),
-            minAlign, _linSampler, _nearSampler, _barrierLog);
+            _device, _swapchain.get(), _pipeLayout, _sceneSets.data(), _postSets.data(), _uniformRingPtrs.data(),
+            minAlign, _linSampler, _nearSampler, _barrierLog, _validationLog);
 
         // ImGui Vulkan init
         VkDescriptorPoolSize imguiPoolSizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
@@ -733,8 +748,7 @@ public:
         AdapterInfo info;
         info.backendName = "Vulkan 1.3 (Sync2 + Dynamic Rendering)";
         info.deviceName = _physProps.deviceName;
-        info.memoryTopology = (_physProps.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-            ? "Discrete VRAM (PCIe Staging)" : "Integrated / Unified Memory";
+        info.memoryTopology = "Host-Visible Coherent Buffers + Device-Local Images";
         info.barrierModel = "Explicit VkImageMemoryBarrier2 (Sync2)";
         info.supportsValidationPanel = true;
         info.maxTextureSize = _physProps.limits.maxImageDimension2D;
@@ -899,6 +913,9 @@ public:
         VkResult r = vkAcquireNextImageKHR(_device, _swapchain->handle(), UINT64_MAX,
                                            _imgAvailSems[_frameSlot], VK_NULL_HANDLE, &_currentSwapImg);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(_window, &w, &h);
+            if (w > 0 && h > 0) _swapchain->resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
             return nullptr;
         }
         vkResetFences(_device, 1, &_inFlightFences[_frameSlot]);
@@ -930,7 +947,12 @@ public:
         pi.swapchainCount = 1;
         pi.pSwapchains = &sc;
         pi.pImageIndices = &_currentSwapImg;
-        vkQueuePresentKHR(_queue, &pi);
+        VkResult pr = vkQueuePresentKHR(_queue, &pi);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(_window, &w, &h);
+            if (w > 0 && h > 0) _swapchain->resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        }
 
         _frameSlot = (_frameSlot + 1) % static_cast<uint32_t>(_maxInFlight);
     }
@@ -943,7 +965,11 @@ public:
 
     double lastGpuFrameMs() const noexcept override { return 0.0; }
     std::vector<std::string> consumeBarrierLog() override { return _barrierLog; }
-    std::vector<std::string> consumeValidationLog() override { return {}; }
+    std::vector<std::string> consumeValidationLog() override {
+        auto out = std::move(_validationLog);
+        _validationLog.clear();
+        return out;
+    }
 
 private:
     std::unique_ptr<VulkanBuffer> createHostBuffer(VkBufferUsageFlags usage, size_t size) {
@@ -995,7 +1021,8 @@ private:
     VkPipelineLayout _pipeLayout = VK_NULL_HANDLE;
     VkDescriptorPool _dsPool = VK_NULL_HANDLE;
     VkDescriptorPool _imguiPool = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, kMaxFramesInFlight> _frameSets{};
+    std::array<VkDescriptorSet, kMaxFramesInFlight> _sceneSets{};
+    std::array<VkDescriptorSet, kMaxFramesInFlight> _postSets{};
     std::array<std::unique_ptr<VulkanBuffer>, kMaxFramesInFlight> _uniformRings;
     std::array<VulkanBuffer*, kMaxFramesInFlight> _uniformRingPtrs{};
     VkSampler _linSampler = VK_NULL_HANDLE;
@@ -1010,6 +1037,7 @@ private:
     uint32_t _frameSlot = 0;
     uint32_t _currentSwapImg = 0;
     std::vector<std::string> _barrierLog;
+    std::vector<std::string> _validationLog;
 };
 
 } // namespace

@@ -114,6 +114,14 @@ public:
     Dx12Swapchain(ID3D12Device* dev, ID3D12CommandQueue* queue, IDXGIFactory4* factory,
                   HWND hwnd, ID3D12DescriptorHeap* rtvHeap, uint32_t rtvStep, uint32_t w, uint32_t h)
         : _device(dev), _rtvHeap(rtvHeap), _rtvStep(rtvStep), _width(w), _height(h) {
+        ComPtr<IDXGIFactory5> factory5;
+        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5)))) {
+            BOOL allowTearing = FALSE;
+            if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing)))) {
+                _allowTearing = (allowTearing == TRUE);
+            }
+        }
+
         DXGI_SWAP_CHAIN_DESC1 scd{};
         scd.Width = w;
         scd.Height = h;
@@ -122,7 +130,7 @@ public:
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.SampleDesc.Count = 1;
-        scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        scd.Flags = _allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
         ComPtr<IDXGISwapChain1> sc1;
         dxCheck(factory->CreateSwapChainForHwnd(queue, hwnd, &scd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
@@ -140,7 +148,7 @@ public:
         if (w == 0 || h == 0) return;
         for (auto& b : _backbuffers) b.Reset();
         dxCheck(_swapchain->ResizeBuffers(kSwapBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                          DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING), "ResizeBuffers");
+                                          _allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0), "ResizeBuffers");
         _width = w;
         _height = h;
         acquireBackbuffers();
@@ -157,8 +165,8 @@ public:
 
     void present() {
         UINT interval = _vsync ? 1 : 0;
-        UINT flags = _vsync ? 0 : DXGI_PRESENT_ALLOW_TEARING;
-        _swapchain->Present(interval, flags);
+        UINT flags = (!_vsync && _allowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        dxCheck(_swapchain->Present(interval, flags), "IDXGISwapChain3::Present");
     }
 
 private:
@@ -181,14 +189,17 @@ private:
     uint32_t _width;
     uint32_t _height;
     bool _vsync = true;
+    bool _allowTearing = false;
 };
 
 class Dx12CommandList final : public ICommandList {
 public:
     Dx12CommandList(ID3D12GraphicsCommandList* cmd, Dx12Swapchain* sc, ID3D12RootSignature* rootSig,
-                    ID3D12DescriptorHeap* srvHeap, Dx12Buffer** uniformRings, std::vector<std::string>& barrierLog)
+                    ID3D12DescriptorHeap* srvHeap, ID3D12DescriptorHeap* samplerHeap, uint32_t samplerStep,
+                    Dx12Buffer** uniformRings, std::vector<std::string>& barrierLog, std::vector<std::string>& validationLog)
         : _cmd(cmd), _swapchain(sc), _rootSig(rootSig), _srvHeap(srvHeap),
-          _uniformRings(uniformRings), _barrierLog(barrierLog) {}
+          _samplerHeap(samplerHeap), _samplerStep(samplerStep),
+          _uniformRings(uniformRings), _barrierLog(barrierLog), _validationLog(validationLog) {}
 
     void resetSlot(uint32_t slot) {
         _frameSlot = slot;
@@ -199,8 +210,8 @@ public:
 
     void begin() override {
         _cmd->SetGraphicsRootSignature(_rootSig);
-        ID3D12DescriptorHeap* heaps[] = {_srvHeap};
-        _cmd->SetDescriptorHeaps(1, heaps);
+        ID3D12DescriptorHeap* heaps[] = {_srvHeap, _samplerHeap};
+        _cmd->SetDescriptorHeaps(2, heaps);
         _cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
@@ -218,6 +229,10 @@ public:
         } else {
             res = _swapchain->currentBackbuffer();
             curState = &_swapchain->currentState();
+        }
+        if (*curState != toDx12State(before)) {
+            _validationLog.push_back(std::string("[Barrier Mismatch] ") + (label ? label : "") +
+                                     " declared before=" + toString(before));
         }
         D3D12_RESOURCE_STATES target = toDx12State(after);
         if (*curState == target) return;
@@ -325,9 +340,14 @@ public:
         _cmd->SetGraphicsRootConstantBufferView(rootIdx, addr);
     }
 
-    void setTexture(ITexture* texture, SamplerKind) override {
+    void setTexture(ITexture* texture, SamplerKind sampler) override {
         auto* dt = static_cast<Dx12Texture*>(texture);
         _cmd->SetGraphicsRootDescriptorTable(2, dt->srvGpu());
+        D3D12_GPU_DESCRIPTOR_HANDLE sampH = _samplerHeap->GetGPUDescriptorHandleForHeapStart();
+        if (sampler == SamplerKind::NearestClamp) {
+            sampH.ptr += _samplerStep;
+        }
+        _cmd->SetGraphicsRootDescriptorTable(3, sampH);
     }
 
     void drawIndexed(uint32_t indexCount) override {
@@ -352,8 +372,11 @@ private:
     Dx12Swapchain* _swapchain;
     ID3D12RootSignature* _rootSig;
     ID3D12DescriptorHeap* _srvHeap;
+    ID3D12DescriptorHeap* _samplerHeap;
+    uint32_t _samplerStep;
     Dx12Buffer** _uniformRings;
     std::vector<std::string>& _barrierLog;
+    std::vector<std::string>& _validationLog;
     uint32_t _frameSlot = 0;
     size_t _uniformOffset = 0;
     ShaderPassKind _boundPassKind = ShaderPassKind::Scene;
@@ -404,6 +427,23 @@ public:
         dxCheck(_device->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&_srvHeap)), "CreateDescriptorHeap(SRV)");
         _srvStep = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
+        D3D12_DESCRIPTOR_HEAP_DESC sampHd{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        dxCheck(_device->CreateDescriptorHeap(&sampHd, IID_PPV_ARGS(&_samplerHeap)), "CreateDescriptorHeap(Sampler)");
+        _samplerStep = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        {
+            D3D12_SAMPLER_DESC sd{};
+            sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sd.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sd.MaxLOD = D3D12_FLOAT32_MAX;
+            auto sh = _samplerHeap->GetCPUDescriptorHandleForHeapStart();
+            _device->CreateSampler(&sd, sh);
+            sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            sh.ptr += _samplerStep;
+            _device->CreateSampler(&sd, sh);
+        }
+
         HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(_window, &w, &h);
@@ -411,9 +451,10 @@ public:
                                                      _rtvHeap.Get(), _rtvStep, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
         _nextRtvIdx = kSwapBufferCount;
 
-        // Root signature: [0]=b0 SceneCBV, [1]=b1 PostCBV, [2]=t0 SRV table + static linear sampler s0
+        // Root signature: [0]=b0 SceneCBV, [1]=b1 PostCBV, [2]=t0 SRV table, [3]=s0 Sampler table
         D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-        std::array<D3D12_ROOT_PARAMETER, 3> params{};
+        D3D12_DESCRIPTOR_RANGE sampRange{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0};
+        std::array<D3D12_ROOT_PARAMETER, 4> params{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {0, 0};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -423,20 +464,15 @@ public:
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[2].DescriptorTable = {1, &srvRange};
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_STATIC_SAMPLER_DESC samp{};
-        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        samp.ShaderRegister = 0;
-        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].DescriptorTable = {1, &sampRange};
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd{};
         rsd.NumParameters = static_cast<UINT>(params.size());
         rsd.pParameters = params.data();
-        rsd.NumStaticSamplers = 1;
-        rsd.pStaticSamplers = &samp;
+        rsd.NumStaticSamplers = 0;
+        rsd.pStaticSamplers = nullptr;
         rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
         ComPtr<ID3DBlob> sigBlob, errBlob;
@@ -462,7 +498,8 @@ public:
         _cmdListRaw->Close();
 
         _cmdList = std::make_unique<Dx12CommandList>(_cmdListRaw.Get(), _swapchain.get(), _rootSig.Get(),
-                                                     _srvHeap.Get(), _uniformRingPtrs.data(), _barrierLog);
+                                                     _srvHeap.Get(), _samplerHeap.Get(), _samplerStep,
+                                                     _uniformRingPtrs.data(), _barrierLog, _validationLog);
 
         // ImGui DX12 init
         _srvAlloc.heap = _srvHeap.Get();
@@ -496,7 +533,7 @@ public:
         AdapterInfo info;
         info.backendName = "Direct3D 12 (Windows Native)";
         info.deviceName = _adapterName;
-        info.memoryTopology = "Discrete VRAM (Upload -> Default)";
+        info.memoryTopology = "Upload Heap Buffers + Default Heap Textures";
         info.barrierModel = "Explicit D3D12_RESOURCE_BARRIER";
         info.supportsValidationPanel = true;
         info.maxTextureSize = 16384;
@@ -582,22 +619,39 @@ public:
         pso.RasterizerState.FrontCounterClockwise = TRUE;
         pso.RasterizerState.DepthClipEnable = TRUE;
 
-        pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        auto& rt0 = pso.BlendState.RenderTarget[0];
+        rt0.BlendEnable = FALSE;
+        rt0.LogicOpEnable = FALSE;
+        rt0.SrcBlend = D3D12_BLEND_ONE;
+        rt0.DestBlend = D3D12_BLEND_ZERO;
+        rt0.BlendOp = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt0.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         if (desc.blendEnable) {
-            auto& rt = pso.BlendState.RenderTarget[0];
-            rt.BlendEnable = TRUE;
-            rt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-            rt.BlendOp = D3D12_BLEND_OP_ADD;
-            rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-            rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            rt0.BlendEnable = TRUE;
+            rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            rt0.BlendOp = D3D12_BLEND_OP_ADD;
+            rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+            rt0.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         }
 
         pso.DepthStencilState.DepthEnable = (desc.hasDepth && desc.depthTest) ? TRUE : FALSE;
         pso.DepthStencilState.DepthWriteMask = (desc.hasDepth && desc.depthTest && desc.depthWrite)
             ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        pso.DepthStencilState.StencilEnable = FALSE;
+        pso.DepthStencilState.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+        pso.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+        const D3D12_DEPTH_STENCILOP_DESC defaultStencilOp = {
+            D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS
+        };
+        pso.DepthStencilState.FrontFace = defaultStencilOp;
+        pso.DepthStencilState.BackFace = defaultStencilOp;
 
         pso.SampleMask = UINT_MAX;
         pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -660,7 +714,11 @@ public:
 
     double lastGpuFrameMs() const noexcept override { return 0.0; }
     std::vector<std::string> consumeBarrierLog() override { return _barrierLog; }
-    std::vector<std::string> consumeValidationLog() override { return {}; }
+    std::vector<std::string> consumeValidationLog() override {
+        auto out = std::move(_validationLog);
+        _validationLog.clear();
+        return out;
+    }
 
 private:
     ComPtr<ID3DBlob> compileShader(const char* entry, const char* target) {
@@ -699,7 +757,8 @@ private:
     ComPtr<ID3D12DescriptorHeap> _rtvHeap;
     ComPtr<ID3D12DescriptorHeap> _dsvHeap;
     ComPtr<ID3D12DescriptorHeap> _srvHeap;
-    uint32_t _rtvStep = 0, _dsvStep = 0, _srvStep = 0;
+    ComPtr<ID3D12DescriptorHeap> _samplerHeap;
+    uint32_t _rtvStep = 0, _dsvStep = 0, _srvStep = 0, _samplerStep = 0;
     uint32_t _nextRtvIdx = 0, _nextDsvIdx = 0, _nextRhiSrvIdx = 0;
     SrvHeapAllocator _srvAlloc{};
     ComPtr<ID3D12RootSignature> _rootSig;
@@ -717,6 +776,7 @@ private:
     int _maxInFlight = 3;
     uint32_t _frameSlot = 0;
     std::vector<std::string> _barrierLog;
+    std::vector<std::string> _validationLog;
 };
 
 } // namespace

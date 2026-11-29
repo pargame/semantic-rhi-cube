@@ -18,16 +18,29 @@ jobs:
           cmake -S . -B build -G Ninja -DENABLE_METAL=ON -DENABLE_VULKAN=OFF
           cmake --build build
 
-  windows-dx12-vulkan:
+  windows-dx12:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Vulkan SDK
-        uses: humbletim/setup-vulkan-sdk@v1.2.0
-        with:
-          vulkan-query-version: latest
-          vulkan-components: Vulkan-Headers,Vulkan-Loader,glslang
-      - name: Configure & Build (DX12 + Vulkan RHI)
+      - name: Configure & Build (Direct3D 12 RHI)
+        run: |
+          cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=OFF
+          cmake --build build --config Release
+
+  windows-vulkan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Official LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          $version = (Invoke-RestMethod -Uri "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          $installer = "$env:TEMP\VulkanSDK-$version-Installer.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "--root", "C:\VulkanSDK\$version", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+          "VULKAN_SDK=C:\VulkanSDK\$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\$version\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Configure & Build (Vulkan + DX12 RHI)
         run: |
           cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=ON
           cmake --build build --config Release

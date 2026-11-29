@@ -134,7 +134,9 @@ public:
         rhi::ITexture* colorAttachment = (_settings.sampleCount > 1) ? _sceneMsaaTex.get() : _sceneResolveTex.get();
         rhi::ITexture* resolveAttachment = (_settings.sampleCount > 1) ? _sceneResolveTex.get() : nullptr;
 
-        cmd->barrier(colorAttachment, rhi::ResourceState::ShaderRead, rhi::ResourceState::RenderTarget, "SceneColor");
+        cmd->barrier(colorAttachment,
+                     (_settings.sampleCount > 1) ? rhi::ResourceState::RenderTarget : rhi::ResourceState::ShaderRead,
+                     rhi::ResourceState::RenderTarget, "SceneColor");
         cmd->barrier(_sceneDepthTex.get(), rhi::ResourceState::DepthWrite, rhi::ResourceState::DepthWrite, "SceneDepth");
 
         rhi::RenderPassDesc pass1{};
@@ -265,9 +267,9 @@ public:
         postU.quantizeBits = _settings.quantizeBits;
         postU.decodeGammaInput = _settings.gammaSpaceBlend ? 1 : 0;
 
-        cmd->setUniform(&postU, sizeof(postU));
         cmd->setTexture(_sceneResolveTex.get(),
                         (_settings.pixelScale > 1) ? rhi::SamplerKind::NearestClamp : rhi::SamplerKind::LinearClamp);
+        cmd->setUniform(&postU, sizeof(postU));
         cmd->drawFullscreenTriangle();
 
         cmd->renderImGui();
