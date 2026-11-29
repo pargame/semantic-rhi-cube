@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SemanticRhiCube LANGUAGES CXX)
+project(SemanticRhiCube VERSION 0.1.0 LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -97,7 +97,36 @@ if(ENABLE_DX12 AND WIN32)
     list(APPEND APP_SOURCES backends/dx12/Dx12Rhi.cpp)
 endif()
 
+set(APP_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+set(APP_PLATFORM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform")
+
+if(WIN32)
+    set(APP_ICON_ICO "${APP_ASSETS_DIR}/icon.ico")
+    configure_file("${APP_PLATFORM_DIR}/windows/app.rc.in" "${CMAKE_BINARY_DIR}/app.rc" @ONLY)
+    list(APPEND APP_SOURCES "${CMAKE_BINARY_DIR}/app.rc")
+elseif(APPLE)
+    set(APP_ICON_ICNS "${APP_ASSETS_DIR}/icon.icns")
+    set_source_files_properties("${APP_ICON_ICNS}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    list(APPEND APP_SOURCES "${APP_ICON_ICNS}")
+endif()
+
 add_executable(semantic_rhi_cube ${APP_SOURCES})
+
+# Double-click friendly targets: GUI subsystem on Windows (no console), .app bundle on macOS.
+set_target_properties(semantic_rhi_cube PROPERTIES
+    WIN32_EXECUTABLE TRUE
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_INFO_PLIST "${APP_PLATFORM_DIR}/macos/Info.plist.in"
+    MACOSX_BUNDLE_BUNDLE_NAME "Semantic RHI Cube"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.pargame.SemanticRhiCube"
+    MACOSX_BUNDLE_ICON_FILE "icon.icns"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_COPYRIGHT "Copyright (c) pargame"
+)
+if(UNIX AND NOT APPLE)
+    set_target_properties(semantic_rhi_cube PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
+endif()
 
 target_include_directories(semantic_rhi_cube PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -161,9 +190,14 @@ if(ENABLE_VULKAN)
     add_custom_target(vulkan_lab_shaders DEPENDS ${VK_SPV_FILES})
     add_dependencies(semantic_rhi_cube vulkan_lab_shaders)
 
+    if(APPLE)
+        set(VK_SHADER_RUNTIME_DIR "$<TARGET_BUNDLE_CONTENT_DIR:semantic_rhi_cube>/Resources/shaders")
+    else()
+        set(VK_SHADER_RUNTIME_DIR "$<TARGET_FILE_DIR:semantic_rhi_cube>/shaders")
+    endif()
     add_custom_command(TARGET semantic_rhi_cube POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:semantic_rhi_cube>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VK_SPV_FILES} "$<TARGET_FILE_DIR:semantic_rhi_cube>/shaders/"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${VK_SHADER_RUNTIME_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${VK_SPV_FILES} "${VK_SHADER_RUNTIME_DIR}/"
     )
 endif()
 
@@ -185,4 +219,41 @@ if(WIN32)
         COMMAND "$<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:semantic_rhi_cube>>,${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:semantic_rhi_cube>;$<TARGET_FILE_DIR:semantic_rhi_cube>,${CMAKE_COMMAND};-E;true>"
         COMMAND_EXPAND_LISTS
     )
+endif()
+
+# Install / packaging layout (cmake --install build --prefix <dir>)
+if(APPLE)
+    install(TARGETS semantic_rhi_cube BUNDLE DESTINATION .)
+    if(TARGET SDL3::SDL3-shared)
+        set(_sdl3_search_dir "$<TARGET_FILE_DIR:SDL3::SDL3-shared>")
+    endif()
+    install(CODE "
+        set(APP_BUNDLE \"\${CMAKE_INSTALL_PREFIX}/semantic_rhi_cube.app\")
+        set(EXE_NAME semantic_rhi_cube)
+        set(SEARCH_DIRS \"${_sdl3_search_dir}\")
+        include(\"${CMAKE_CURRENT_SOURCE_DIR}/cmake/BundleMacOSDylibs.cmake\")
+    ")
+elseif(WIN32)
+    install(TARGETS semantic_rhi_cube RUNTIME DESTINATION .)
+    install(FILES $<TARGET_RUNTIME_DLLS:semantic_rhi_cube> DESTINATION .)
+    if(ENABLE_VULKAN)
+        install(FILES ${VK_SPV_FILES} DESTINATION shaders)
+    endif()
+else()
+    install(TARGETS semantic_rhi_cube RUNTIME DESTINATION .)
+    if(TARGET SDL3::SDL3-shared)
+        install(CODE "
+            file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/lib\")
+            file(COPY_FILE \"$<TARGET_FILE:SDL3::SDL3-shared>\"
+                 \"\${CMAKE_INSTALL_PREFIX}/lib/$<TARGET_SONAME_FILE_NAME:SDL3::SDL3-shared>\")
+        ")
+    endif()
+    if(ENABLE_VULKAN)
+        install(FILES ${VK_SPV_FILES} DESTINATION shaders)
+    endif()
+    install(FILES "${APP_PLATFORM_DIR}/linux/io.github.pargame.SemanticRhiCube.desktop"
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+            DESTINATION .)
+    install(PROGRAMS "${APP_PLATFORM_DIR}/linux/install-desktop-entry.sh" DESTINATION .)
+    install(FILES "${APP_ASSETS_DIR}/icon-256.png" DESTINATION . RENAME semantic-rhi-cube.png)
 endif()

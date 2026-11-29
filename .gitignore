@@ -24,3 +24,9 @@ compile_commands.json
 .claude/
 .collab/
 .gemini/
+
+# ImGui 런타임 레이아웃 (실행 시 CWD에 생성될 수 있음)
+imgui.ini
+
+# 패키징 산출물
+dist/

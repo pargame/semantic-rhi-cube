@@ -18,7 +18,8 @@
 ```bash
 cmake -S . -B build/debug -G Ninja
 cmake --build build/debug
-./build/debug/semantic_rhi_cube --metal
+./build/debug/semantic_rhi_cube.app/Contents/MacOS/semantic_rhi_cube --metal
+open build/debug/semantic_rhi_cube.app          # Finder 더블클릭과 동일
 ```
 
 ### Windows (Direct3D 12 + Vulkan 네이티브)
@@ -35,6 +36,27 @@ cmake -S . -B build -G Ninja -DENABLE_VULKAN=ON
 cmake --build build
 ./build/semantic_rhi_cube --vulkan
 ```
+
+## 더블클릭 실행 패키지
+
+`v*` 태그를 푸시하면 GitHub Actions가 OS별 패키지를 빌드해 [Releases](https://github.com/pargame/semantic-rhi-cube/releases)에 첨부합니다(일반 푸시/PR은 CI 아티팩트로만 업로드).
+
+| OS | 파일 | 실행 |
+|---|---|---|
+| macOS (arm64) | `semantic-rhi-cube-macos-arm64.zip` | 압축 해제 후 `semantic_rhi_cube.app` 더블클릭 (`libSDL3` 내장, ad-hoc 서명) |
+| Windows (x64) | `semantic-rhi-cube-windows-x64.zip` | `semantic_rhi_cube.exe` 더블클릭 (콘솔 창 없음, `SDL3.dll`·`shaders/` 동봉) |
+| Linux (x64) | `semantic-rhi-cube-linux-x64.tar.gz` | `semantic_rhi_cube` 실행 또는 `./install-desktop-entry.sh`로 앱 메뉴 등록 |
+
+- macOS는 공증(notarization)되지 않은 빌드이므로 첫 실행 시 우클릭 → **열기**, 또는 `xattr -dr com.apple.quarantine semantic_rhi_cube.app`가 필요할 수 있습니다.
+- 셰이더(`.spv`)는 `SDL_GetBasePath()` 기준(실행 파일 옆 `shaders/`, macOS 번들 `Contents/Resources/shaders/`)으로 탐색하므로 작업 디렉터리와 무관하게 실행됩니다. ImGui 레이아웃(`imgui.ini`)은 사용자 설정 디렉터리에 저장됩니다.
+
+로컬에서 동일한 패키지 레이아웃을 만들려면:
+```bash
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release
+cmake --install build/release --prefix dist/macos   # macOS: SDL3를 .app/Contents/Frameworks로 번들링 + 재서명
+```
+앱 아이콘은 `python3 tools/generate_icons.py`(Pillow)로 `assets/`에 재생성할 수 있습니다.
 
 ## 설계 문서
 - **RHI 아키텍처 및 인터랙티브 랩 기획서**: [docs/rhi-architecture-plan.md](docs/rhi-architecture-plan.md)

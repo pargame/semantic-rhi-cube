@@ -1,4 +1,5 @@
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include <imgui.h>
 #include <iostream>
 #include <memory>
@@ -54,6 +55,8 @@ int main(int argc, char** argv) {
         if (arg == "--smoke")  smokeTest = true;
     }
 
+    SDL_SetAppMetadata("Semantic RHI Cube", "0.1.0", "io.github.pargame.SemanticRhiCube");
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         return 1;
@@ -72,6 +75,13 @@ int main(int argc, char** argv) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    // Double-click launches start with an arbitrary (often read-only) CWD, so keep imgui.ini in the user pref dir.
+    static std::string iniPath;
+    if (char* prefDir = SDL_GetPrefPath("pargame", "SemanticRhiCube")) {
+        iniPath = std::string(prefDir) + "imgui.ini";
+        SDL_free(prefDir);
+        ImGui::GetIO().IniFilename = iniPath.c_str();
+    }
     ImGui::StyleColorsDark();
     ImGui::GetStyle().WindowRounding = 8.0f;
     ImGui::GetStyle().FrameRounding = 5.0f;
@@ -94,6 +104,10 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& e) {
         std::cerr << "Fatal error: " << e.what() << "\n";
+        // GUI-subsystem / bundle launches have no visible console, so surface the error.
+        if (!smokeTest) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Semantic RHI Cube", e.what(), window);
+        }
         ImGui::DestroyContext();
         SDL_DestroyWindow(window);
         SDL_Quit();

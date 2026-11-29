@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Semantic RHI Cube
+GenericName=RHI Rendering Lab
+Comment=0-9 stage interactive rendering lab on a thin semantic RHI (Vulkan)
+Exec=sh -c "cd \\"\\$(dirname \\"\\$1\\")\\" && exec ./semantic_rhi_cube" sh %k
+Icon=semantic-rhi-cube
+Terminal=false
+Categories=Development;Graphics;Education;
+StartupNotify=true
+StartupWMClass=io.github.pargame.SemanticRhiCube

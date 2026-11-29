@@ -3,6 +3,7 @@ name: Multi-OS Build CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -15,8 +16,23 @@ jobs:
         run: brew install sdl3 ninja
       - name: Configure & Build (Metal RHI)
         run: |
-          cmake -S . -B build -G Ninja -DENABLE_METAL=ON -DENABLE_VULKAN=OFF
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_METAL=ON -DENABLE_VULKAN=OFF
           cmake --build build
+      - name: Package self-contained .app
+        run: |
+          PKG=semantic-rhi-cube-macos-arm64
+          cmake --install build --prefix "dist/$PKG"
+          APP="dist/$PKG/semantic_rhi_cube.app"
+          test -f "$APP/Contents/Resources/icon.icns"
+          test -f "$APP/Contents/Frameworks/libSDL3.0.dylib"
+          otool -L "$APP/Contents/MacOS/semantic_rhi_cube" | grep -q "@executable_path/../Frameworks/libSDL3"
+          if otool -L "$APP/Contents/MacOS/semantic_rhi_cube" | grep -q /opt/homebrew; then exit 1; fi
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$PKG.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: semantic-rhi-cube-macos-arm64
+          path: semantic-rhi-cube-macos-arm64.zip
 
   windows-dx12:
     runs-on: windows-latest
@@ -46,6 +62,19 @@ jobs:
           cmake -S . -B build -DENABLE_DX12=ON -DENABLE_VULKAN=ON
           cmake --build build --config Release
           if (!(Test-Path build\Release\SDL3.dll)) { exit 1 }
+      - name: Package .exe + SDL3.dll + shaders
+        shell: pwsh
+        run: |
+          $pkg = "semantic-rhi-cube-windows-x64"
+          cmake --install build --config Release --prefix "dist\$pkg"
+          foreach ($f in @("semantic_rhi_cube.exe", "SDL3.dll", "shaders\scene.vert.spv", "shaders\post.frag.spv")) {
+            if (!(Test-Path "dist\$pkg\$f")) { Write-Error "missing $f"; exit 1 }
+          }
+          Compress-Archive -Path "dist\$pkg" -DestinationPath "$pkg.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: semantic-rhi-cube-windows-x64
+          path: semantic-rhi-cube-windows-x64.zip
 
   linux-vulkan:
     runs-on: ubuntu-latest
@@ -57,5 +86,44 @@ jobs:
           sudo apt-get install -y ninja-build libvulkan-dev glslang-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev libdbus-1-dev
       - name: Configure & Build (Vulkan RHI)
         run: |
-          cmake -S . -B build -G Ninja -DENABLE_VULKAN=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_VULKAN=ON
           cmake --build build
+      - name: Package executable + .desktop + icon + shaders
+        run: |
+          PKG=semantic-rhi-cube-linux-x64
+          cmake --install build --prefix "dist/$PKG"
+          cd "dist/$PKG"
+          for f in semantic_rhi_cube io.github.pargame.SemanticRhiCube.desktop semantic-rhi-cube.png \
+                   install-desktop-entry.sh shaders/scene.vert.spv shaders/post.frag.spv; do
+            test -e "$f" || { echo "missing $f"; exit 1; }
+          done
+          ls lib/libSDL3.so.*
+          readelf -d semantic_rhi_cube | grep -E 'RUNPATH|RPATH' | grep -q '\$ORIGIN/lib'
+          ldd semantic_rhi_cube | grep libSDL3 | grep -q "$PWD/lib/"
+          desktop-file-validate io.github.pargame.SemanticRhiCube.desktop || true
+          cd ..
+          tar -czf "../$PKG.tar.gz" "$PKG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: semantic-rhi-cube-linux-x64
+          path: semantic-rhi-cube-linux-x64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ macos-metal, windows-dx12, windows-vulkan, linux-vulkan ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/semantic-rhi-cube-macos-arm64.zip
+            release/semantic-rhi-cube-windows-x64.zip
+            release/semantic-rhi-cube-linux-x64.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true

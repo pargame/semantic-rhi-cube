@@ -62,10 +62,16 @@ VkImageLayout toVkLayout(ResourceState s) {
 }
 
 std::vector<char> readSpvFile(const std::string& filename) {
-    std::vector<std::filesystem::path> candidates = {
-        std::filesystem::path("shaders") / filename,
-        std::filesystem::path(SDL_GetBasePath() ? SDL_GetBasePath() : "") / "shaders" / filename
-    };
+    // SDL_GetBasePath(): exe dir on Windows/Linux, Contents/Resources/ inside a macOS .app.
+    // Check it first so double-click launches work regardless of the CWD.
+    std::vector<std::filesystem::path> candidates;
+    if (const char* base = SDL_GetBasePath()) {
+        const std::filesystem::path basePath(base);
+        candidates.push_back(basePath / "shaders" / filename);
+        candidates.push_back(basePath / ".." / "Resources" / "shaders" / filename);
+        candidates.push_back(basePath / ".." / "MacOS" / "shaders" / filename);
+    }
+    candidates.push_back(std::filesystem::path("shaders") / filename);
     for (const auto& p : candidates) {
         std::ifstream f(p, std::ios::binary | std::ios::ate);
         if (f.is_open()) {
