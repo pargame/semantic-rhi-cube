@@ -400,9 +400,10 @@ private:
 
     void buildImGuiPanel() {
         ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(400, 740), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(410, 740), ImGuiCond_FirstUseEver);
         ImGui::Begin("Semantic 3D Lab (0-9 Stages)");
-        ImGui::PushItemWidth(-175.0f);
+        const float availW = ImGui::GetContentRegionAvail().x;
+        ImGui::PushItemWidth(std::max(120.0f, std::min(availW * 0.65f, availW - 155.0f)));
 
         // Quick Presets
         if (ImGui::CollapsingHeader("Quick Presets", ImGuiTreeNodeFlags_DefaultOpen)) {
