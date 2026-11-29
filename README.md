@@ -59,5 +59,5 @@ cmake --install build/release --prefix dist/macos   # macOS: SDL3를 .app/Conten
 앱 아이콘은 `python3 tools/generate_icons.py`(Pillow)로 `assets/`에 재생성할 수 있습니다.
 
 ## 설계 문서
-- **RHI 아키텍처 및 인터랙티브 랩 기획서**: [docs/rhi-architecture-plan.md](docs/rhi-architecture-plan.md)
+- **RHI 아키텍처 설계 문서**: [docs/rhi-architecture-plan.md](docs/rhi-architecture-plan.md)
 - **상위 0–9단계 의미론적 설계**: [`rotating-cube-3d/docs/3d-rendering-semantics.md`](https://github.com/pargame/rotating-cube-3d/blob/main/docs/3d-rendering-semantics.md)
